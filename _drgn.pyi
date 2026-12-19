@@ -109,7 +109,7 @@ class Program:
     core_dump_path: Optional[str]
     """
     Path of the core dump that this program was created from, or ``None`` if it
-    was not created from a core dump.
+    was not created from a core dump file.
     """
 
     language: Language
@@ -805,6 +805,22 @@ class Program:
         symbols; see :meth:`load_default_debug_info()`.
 
         :param path: Core dump file path or open file descriptor.
+        """
+        ...
+
+    def set_core_dump_buffer(self, buffer: Buffer) -> None:
+        """
+        Set the program to a core dump in memory.
+
+        This is the same as :meth:`set_core_dump()`, except that it takes the
+        contents of the core dump, for example as an :class:`mmap.mmap`. Only
+        ELF core dumps are supported.
+
+        The buffer is not copied. It must not be modified, and if it is a
+        mapped file, the file must not be modified or truncated, for as long as
+        the program exists.
+
+        :param buffer: Contents of core dump.
         """
         ...
 
@@ -4160,6 +4176,7 @@ _with_lzma: bool
 _with_pcre2: bool
 _with_pcre2_utf: bool
 
+def _parse_addr2line(s: str, /) -> Tuple[str, int]: ...
 def _linux_helper_direct_mapping_offset(__prog: Program) -> int: ...
 def _linux_helper_read_vm(
     prog: Program, pgtable: Object, address: IntegerLike, size: IntegerLike
