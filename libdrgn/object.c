@@ -4,6 +4,7 @@
 #include <assert.h>
 #include <inttypes.h>
 #include <limits.h>
+#include <math.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -480,7 +481,7 @@ drgn_object_set_reference_internal(struct drgn_object *res,
 		}
 	}
 	if (type->bit_size > UINT64_MAX - bit_offset) {
-		return drgn_error_format(DRGN_ERROR_OVERFLOW,
+		return drgn_error_create(DRGN_ERROR_OVERFLOW,
 					 "object is too large");
 	}
 
@@ -585,6 +586,11 @@ drgn_object_fragment_internal(struct drgn_object *res,
 
 	SWITCH_ENUM(obj->kind) {
 	case DRGN_OBJECT_VALUE: {
+		if (!drgn_object_encoding_is_complete(type->encoding)) {
+			drgn_object_set_absent_internal(res, type,
+							DRGN_ABSENCE_REASON_OTHER);
+			return NULL;
+		}
 		uint64_t bit_end;
 		if (bit_offset < 0
 		    || __builtin_add_overflow(bit_offset, type->bit_size,
@@ -1057,7 +1063,7 @@ drgn_object_read_c_string(const struct drgn_object *obj, char **ret)
 	underlying_type = drgn_underlying_type(obj->type);
 	switch (drgn_type_kind(underlying_type)) {
 	case DRGN_TYPE_POINTER:
-		err = drgn_object_value_unsigned(obj, &address);
+		err = drgn_object_read_unsigned(obj, &address);
 		if (err)
 			return err;
 		max_size = SIZE_MAX;
@@ -1075,10 +1081,10 @@ drgn_object_read_c_string(const struct drgn_object *obj, char **ret)
 		}
 		SWITCH_ENUM(obj->kind) {
 		case DRGN_OBJECT_VALUE: {
-			const char *buf;
+			const char *buf, *p;
 			uint64_t value_size;
 			size_t len;
-			char *p, *str;
+			char *str;
 
 			buf = drgn_object_buffer(obj);
 			value_size = drgn_object_size(obj);
@@ -1142,35 +1148,68 @@ drgn_format_object(const struct drgn_object *obj,
 	return lang->format_object(obj, options, ret);
 }
 
+// Converting a floating-point value to an integer is undefined in C if the
+// value is NaN or its integral part is out of range of the integer type. We
+// define it as: NaN is converted to zero and out-of-range values saturate to
+// the minimum or maximum value.
+static int64_t double_to_signed(double fvalue, uint64_t bit_size)
+{
+	if (isnan(fvalue))
+		return 0;
+	// 2^(bit_size - 1), which is exactly representable as a double.
+	uint64_t magnitude = UINT64_C(1) << (bit_size - 1);
+	double bound = magnitude;
+	int64_t max = magnitude - 1;
+	if (fvalue >= bound)
+		return max;
+	if (fvalue <= -bound)
+		return -max - 1;
+	return fvalue;
+}
+
+static uint64_t double_to_unsigned(double fvalue, uint64_t bit_size)
+{
+	if (isnan(fvalue))
+		return 0;
+	// 2^bit_size, which is exactly representable as a double.
+	double bound = 2.0 * (UINT64_C(1) << (bit_size - 1));
+	if (fvalue >= bound)
+		return UINT64_MAX >> (64 - bit_size);
+	if (fvalue < 0)
+		return 0;
+	return fvalue;
+}
+
 static struct drgn_error *
 drgn_object_convert_signed(const struct drgn_object *obj, uint64_t bit_size,
 			   int64_t *ret)
 {
 	struct drgn_error *err;
-	union drgn_value value_mem;
-	const union drgn_value *value;
 
-	err = drgn_object_read_value(obj, &value_mem, &value);
-	if (err)
-		return err;
 	switch (obj->encoding) {
 	case DRGN_OBJECT_ENCODING_SIGNED:
 	case DRGN_OBJECT_ENCODING_UNSIGNED:
-		*ret = truncate_signed(value->svalue, bit_size);
-		break;
 	case DRGN_OBJECT_ENCODING_FLOAT:
-		*ret = truncate_signed(value->fvalue, bit_size);
 		break;
 	case DRGN_OBJECT_ENCODING_SIGNED_BIG:
 	case DRGN_OBJECT_ENCODING_UNSIGNED_BIG:
 		return &drgn_integer_too_big;
 	default:
-		err = drgn_error_create(DRGN_ERROR_TYPE,
-					"object cannot be converted to integer");
-		break;
+		return drgn_error_create(DRGN_ERROR_TYPE,
+					 "object cannot be converted to integer");
 	}
+
+	union drgn_value value_mem;
+	const union drgn_value *value;
+	err = drgn_object_read_value(obj, &value_mem, &value);
+	if (err)
+		return err;
+	if (obj->encoding == DRGN_OBJECT_ENCODING_FLOAT)
+		*ret = double_to_signed(value->fvalue, bit_size);
+	else
+		*ret = truncate_signed(value->svalue, bit_size);
 	drgn_object_deinit_value(obj, value);
-	return err;
+	return NULL;
 }
 
 static struct drgn_error *
@@ -1178,39 +1217,53 @@ drgn_object_convert_unsigned(const struct drgn_object *obj, uint64_t bit_size,
 			     uint64_t *ret)
 {
 	struct drgn_error *err;
-	union drgn_value value_mem;
-	const union drgn_value *value;
 
-	err = drgn_object_read_value(obj, &value_mem, &value);
-	if (err)
-		return err;
 	switch (obj->encoding) {
 	case DRGN_OBJECT_ENCODING_SIGNED:
 	case DRGN_OBJECT_ENCODING_UNSIGNED:
-		*ret = truncate_unsigned(value->uvalue, bit_size);
-		break;
 	case DRGN_OBJECT_ENCODING_FLOAT:
-		*ret = truncate_unsigned(value->fvalue, bit_size);
 		break;
 	case DRGN_OBJECT_ENCODING_SIGNED_BIG:
 	case DRGN_OBJECT_ENCODING_UNSIGNED_BIG:
 		return &drgn_integer_too_big;
 	default:
-		err = drgn_error_create(DRGN_ERROR_TYPE,
-					"object cannot be converted to integer");
-		break;
+		return drgn_error_create(DRGN_ERROR_TYPE,
+					 "object cannot be converted to integer");
 	}
+
+	union drgn_value value_mem;
+	const union drgn_value *value;
+	err = drgn_object_read_value(obj, &value_mem, &value);
+	if (err)
+		return err;
+	if (obj->encoding == DRGN_OBJECT_ENCODING_FLOAT)
+		*ret = double_to_unsigned(value->fvalue, bit_size);
+	else
+		*ret = truncate_unsigned(value->uvalue, bit_size);
 	drgn_object_deinit_value(obj, value);
-	return err;
+	return NULL;
 }
 
 static struct drgn_error *
 drgn_object_convert_float(const struct drgn_object *obj, double *fvalue)
 {
 	struct drgn_error *err;
+
+	switch (obj->encoding) {
+	case DRGN_OBJECT_ENCODING_SIGNED:
+	case DRGN_OBJECT_ENCODING_UNSIGNED:
+	case DRGN_OBJECT_ENCODING_FLOAT:
+		break;
+	case DRGN_OBJECT_ENCODING_SIGNED_BIG:
+	case DRGN_OBJECT_ENCODING_UNSIGNED_BIG:
+		return &drgn_integer_too_big;
+	default:
+		return drgn_error_create(DRGN_ERROR_TYPE,
+					 "object cannot be converted to floating-point");
+	}
+
 	union drgn_value value_mem;
 	const union drgn_value *value;
-
 	err = drgn_object_read_value(obj, &value_mem, &value);
 	if (err)
 		return err;
@@ -1224,16 +1277,11 @@ drgn_object_convert_float(const struct drgn_object *obj, double *fvalue)
 	case DRGN_OBJECT_ENCODING_FLOAT:
 		*fvalue = value->fvalue;
 		break;
-	case DRGN_OBJECT_ENCODING_SIGNED_BIG:
-	case DRGN_OBJECT_ENCODING_UNSIGNED_BIG:
-		return &drgn_integer_too_big;
 	default:
-		err = drgn_error_create(DRGN_ERROR_TYPE,
-					"object cannot be converted to floating-point");
-		break;
+		UNREACHABLE();
 	}
 	drgn_object_deinit_value(obj, value);
-	return err;
+	return NULL;
 }
 
 static struct drgn_error *
@@ -1302,6 +1350,8 @@ drgn_array_object_is_zero(const struct drgn_object *obj,
 static struct drgn_error *
 drgn_object_is_zero_impl(const struct drgn_object *obj, bool *ret)
 {
+	drgn_recursion_guard(1000, "maximum object depth exceeded");
+
 	struct drgn_error *err;
 
 	switch (obj->encoding) {
@@ -1381,6 +1431,16 @@ struct drgn_error *drgn_object_is_zero(const struct drgn_object *obj, bool *ret)
 {
 	*ret = true;
 	return drgn_object_is_zero_impl(obj, ret);
+}
+
+struct drgn_error *
+drgn_object_is_zero_or_incomplete(const struct drgn_object *obj, bool *ret)
+{
+	if (!drgn_object_encoding_is_complete(obj->encoding)) {
+		*ret = true;
+		return NULL;
+	}
+	return drgn_object_is_zero(obj, ret);
 }
 
 LIBDRGN_PUBLIC struct drgn_error *
@@ -1563,7 +1623,7 @@ drgn_object_address_of(struct drgn_object *res, const struct drgn_object *obj)
 
 	SWITCH_ENUM(obj->kind) {
 	case DRGN_OBJECT_VALUE:
-		return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 					 "cannot take address of value");
 	case DRGN_OBJECT_REFERENCE:
 		break;
@@ -1574,7 +1634,7 @@ drgn_object_address_of(struct drgn_object *res, const struct drgn_object *obj)
 	}
 
 	if (obj->is_bit_field || obj->bit_offset) {
-		return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 					 "cannot take address of bit field");
 	}
 
@@ -1588,7 +1648,7 @@ drgn_object_address_of(struct drgn_object *res, const struct drgn_object *obj)
 		return err;
 	struct drgn_qualified_type result_type;
 	err = drgn_pointer_type_create(drgn_object_program(obj), qualified_type,
-				       address_size, DRGN_PROGRAM_ENDIAN,
+				       address_size, DRGN_PROGRAM_ENDIAN, NULL,
 				       drgn_type_language(qualified_type.type),
 				       &result_type.type);
 	if (err)
@@ -1728,6 +1788,88 @@ drgn_object_member_dereference(struct drgn_object *res,
 					      member_bit_field_size);
 }
 
+static struct drgn_error *drgn_object_discr_union_member(struct drgn_object *res, const struct drgn_object *obj,
+							 size_t i)
+{
+	struct drgn_error *err;
+	struct drgn_type_member *member = &drgn_type_members(drgn_underlying_type(obj->type))[i];
+	struct drgn_qualified_type member_type;
+	uint64_t member_bit_field_size;
+	err = drgn_member_type(member, &member_type, &member_bit_field_size);
+	if (err)
+		return err;
+	return drgn_object_fragment(res, obj, member_type, member->bit_offset, member_bit_field_size);
+}
+
+LIBDRGN_PUBLIC struct drgn_error *drgn_object_discriminant(struct drgn_object *res, const struct drgn_object *obj)
+{
+	if (drgn_object_program(res) != drgn_object_program(obj))
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT, "objects are from different programs");
+	if (!drgn_type_is_discriminated_union(drgn_underlying_type(obj->type)))
+		return drgn_type_error("'%s' is not a discriminated union", obj->type);
+	return drgn_object_discr_union_member(res, obj, 0);
+}
+
+struct drgn_error *drgn_object_variant_index(const struct drgn_object *obj, size_t *ret)
+{
+	struct drgn_error *err;
+	struct drgn_type *type = drgn_underlying_type(obj->type);
+	if (!drgn_type_is_discriminated_union(type))
+		return drgn_type_error("'%s' is not a discriminated union", obj->type);
+
+	DRGN_OBJECT(discr, drgn_object_program(obj));
+	err = drgn_object_discr_union_member(&discr, obj, 0);
+	if (err)
+		return err;
+	uint64_t uvalue;
+	bool fits;
+	if (discr.encoding == DRGN_OBJECT_ENCODING_SIGNED_BIG || discr.encoding == DRGN_OBJECT_ENCODING_UNSIGNED_BIG) {
+		union drgn_value value_mem;
+		const union drgn_value *value;
+		err = drgn_object_read_value(&discr, &value_mem, &value);
+		if (err)
+			return err;
+		fits = deserialize_int64(value->bufp, drgn_object_size(&discr), discr.little_endian,
+					 drgn_type_discriminant_is_signed(type), &uvalue);
+		drgn_object_deinit_value(&discr, value);
+	} else {
+		union drgn_value value;
+		err = drgn_object_read_integer(&discr, &value);
+		if (err)
+			return err;
+		uvalue = value.uvalue;
+		fits = true;
+	}
+
+	union drgn_type_discriminant *discrs = drgn_type_discriminants(type);
+	size_t num_members = drgn_type_num_members(type);
+	size_t default_discr = drgn_type_default_discriminant(type);
+	if (fits) {
+		for (size_t i = 1; i < num_members; i++) {
+			if (i != default_discr && discrs[i - 1].uvalue == uvalue) {
+				*ret = i;
+				return NULL;
+			}
+		}
+	}
+	if (default_discr == 0)
+		return drgn_error_create(DRGN_ERROR_LOOKUP, "discriminant does not match any variant");
+	*ret = default_discr;
+	return NULL;
+}
+
+LIBDRGN_PUBLIC struct drgn_error *drgn_object_variant(struct drgn_object *res, const struct drgn_object *obj)
+{
+	struct drgn_error *err;
+	if (drgn_object_program(res) != drgn_object_program(obj))
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT, "objects are from different programs");
+	size_t i;
+	err = drgn_object_variant_index(obj, &i);
+	if (err)
+		return err;
+	return drgn_object_discr_union_member(res, obj, i);
+}
+
 LIBDRGN_PUBLIC
 struct drgn_error *drgn_object_subobject(struct drgn_object *res,
 					 const struct drgn_object *obj,
@@ -1771,7 +1913,7 @@ drgn_object_container_of(struct drgn_object *res, const struct drgn_object *obj,
 		return err;
 
 	uint64_t address;
-	err = drgn_object_value_unsigned(obj, &address);
+	err = drgn_object_read_unsigned(obj, &address);
 	if (err)
 		return err;
 
@@ -1782,7 +1924,7 @@ drgn_object_container_of(struct drgn_object *res, const struct drgn_object *obj,
 		return err;
 	struct drgn_qualified_type result_type;
 	err = drgn_pointer_type_create(drgn_object_program(obj), qualified_type,
-				       address_size, DRGN_PROGRAM_ENDIAN,
+				       address_size, DRGN_PROGRAM_ENDIAN, NULL,
 				       drgn_type_language(qualified_type.type),
 				       &result_type.type);
 	if (err)
@@ -1854,7 +1996,7 @@ static struct drgn_error *pointer_operand(const struct drgn_object *ptr,
 	case DRGN_OBJECT_ENCODING_INCOMPLETE_BUFFER:
 		SWITCH_ENUM(ptr->kind) {
 		case DRGN_OBJECT_VALUE:
-			return drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+			return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 						 "cannot get address of value");
 		case DRGN_OBJECT_REFERENCE:
 			*ret = ptr->address;
@@ -2498,8 +2640,8 @@ INTEGER_BINARY_OP(xor, ^)
 		uint64_t uvalue;						\
 	} tmp;									\
 	_err = drgn_object_convert_signed((obj), _type->bit_size, &tmp.svalue);	\
-	tmp.uvalue = op tmp.uvalue;						\
 	if (!_err) {								\
+		tmp.uvalue = op tmp.uvalue;					\
 		_err = drgn_object_set_signed_internal((res), _type,		\
 						       tmp.svalue);		\
 	}									\

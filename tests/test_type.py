@@ -1,6 +1,8 @@
 # Copyright (c) Meta Platforms, Inc. and affiliates.
 # SPDX-License-Identifier: LGPL-2.1-or-later
 
+import weakref
+
 from drgn import (
     Architecture,
     Language,
@@ -396,6 +398,177 @@ class TestType(MockProgramTestCase):
             ),
         )
 
+    def test_discr_union(self):
+        u32 = self.prog.int_type("u32", 4, False)
+        none = self.prog.struct_type("None", 8, ())
+        some = self.prog.struct_type("Some", 8, (TypeMember(u32, "__0", 32),))
+        members = (TypeMember(u32), TypeMember(none, "None"), TypeMember(some, "Some"))
+
+        t = self.prog.union_type("Option<u32>", 8, members, discriminants=(0, 1))
+        self.assertEqual(t.kind, TypeKind.UNION)
+        self.assertEqual(t.tag, "Option<u32>")
+        self.assertEqual(t.size, 8)
+        self.assertIdentical(
+            t.members,
+            (
+                TypeMember(u32, None, 0),
+                TypeMember(none, "None", 0),
+                TypeMember(some, "Some", 0),
+            ),
+        )
+        self.assertEqual(t.discriminants, (0, 1))
+        self.assertTrue(t.is_complete())
+        self.assertEqual(
+            repr(t),
+            "prog.union_type(tag='Option<u32>', size=8, members=(TypeMember(prog.type('u32'), bit_offset=0), TypeMember(prog.type('struct None'), name='None', bit_offset=0), TypeMember(prog.type('struct Some'), name='Some', bit_offset=0)), discriminants=(0, 1))",
+        )
+        self.assertEqual(sizeof(t), 8)
+
+        # Default variant.
+        t = self.prog.union_type("Option<&u32>", 8, members, discriminants=[0, None])
+        self.assertEqual(t.discriminants, (0, None))
+
+        # Signed discriminant.
+        i8 = self.prog.int_type("i8", 1, True)
+        t = self.prog.union_type(
+            "S",
+            8,
+            (TypeMember(i8), TypeMember(none, "A"), TypeMember(none, "B")),
+            discriminants=(-1, 1),
+        )
+        self.assertEqual(t.discriminants, (-1, 1))
+
+        # Full 64-bit range.
+        i64 = self.prog.int_type("i64", 8, True)
+        u64 = self.prog.int_type("u64", 8, False)
+        t = self.prog.union_type(
+            "S",
+            8,
+            (TypeMember(i64), TypeMember(none, "A"), TypeMember(none, "B")),
+            discriminants=(-(2**63), 2**63 - 1),
+        )
+        self.assertEqual(t.discriminants, (-(2**63), 2**63 - 1))
+        t = self.prog.union_type(
+            "U",
+            8,
+            (TypeMember(u64), TypeMember(none, "A")),
+            discriminants=(2**64 - 1,),
+        )
+        self.assertEqual(t.discriminants, (2**64 - 1,))
+
+        # Discriminant behind a typedef.
+        t = self.prog.union_type(
+            "T",
+            8,
+            (TypeMember(self.prog.typedef_type("discr_t", i8)), TypeMember(none, "A")),
+            discriminants=(-2,),
+        )
+        self.assertEqual(t.discriminants, (-2,))
+
+        # No variants.
+        t = self.prog.union_type("V", 8, (TypeMember(u32),), discriminants=())
+        self.assertEqual(t.discriminants, ())
+
+        # Ordinary unions don't have discriminants, and other types don't have
+        # the attribute.
+        self.assertIsNone(self.prog.union_type("U", 8, members).discriminants)
+        self.assertIsNone(
+            self.prog.union_type("U", 8, members, discriminants=None).discriminants
+        )
+        self.assertRaises(AttributeError, getattr, some, "discriminants")
+        self.assertRaises(AttributeError, getattr, u32, "discriminants")
+
+        self.assertRaisesRegex(
+            ValueError,
+            "one discriminant per variant",
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=(0,),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "one discriminant per variant",
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=(0, 1, 2),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "more than one default variant",
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=(None, None),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "must have discriminant member",
+            self.prog.union_type,
+            "X",
+            8,
+            (),
+            discriminants=(),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "must have integer type",
+            self.prog.union_type,
+            "X",
+            8,
+            (TypeMember(none, "None"), TypeMember(some, "Some")),
+            discriminants=(0,),
+        )
+        self.assertRaisesRegex(
+            ValueError,
+            "incomplete union type must not have discriminants",
+            self.prog.union_type,
+            "X",
+            None,
+            None,
+            discriminants=(),
+        )
+        self.assertRaisesRegex(
+            TypeError,
+            "discriminants must be sequence or None",
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=1,
+        )
+        self.assertRaises(
+            TypeError,
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=("0", 1),
+        )
+        self.assertRaises(
+            (ValueError, OverflowError),
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=(-1, 1),
+        )
+        self.assertRaises(
+            OverflowError,
+            self.prog.union_type,
+            "X",
+            8,
+            members,
+            discriminants=(2**64, 1),
+        )
+        self.assertRaises(
+            TypeError, self.prog.struct_type, "X", 8, members, discriminants=(0, 1)
+        )
+
     def test_class(self):
         t = self.prog.class_type(
             "coord",
@@ -580,6 +753,11 @@ class TestType(MockProgramTestCase):
 
         self.assertRaises(TypeError, self.prog.int_type("int", 4, True).member, "foo")
 
+    def test_anonymous_member_cycle(self):
+        type = self.prog.struct_type(None, 8, (TypeMember(lambda: type),))
+        self.assertRaises(RecursionError, type.member, "foo")
+        self.assertRaises(RecursionError, type.has_member, "foo")
+
     def test_offsetof(self):
         self.assertEqual(offsetof(self.line_segment_type, "b"), 8)
         self.assertEqual(offsetof(self.line_segment_type, "a.y"), 4)
@@ -626,6 +804,21 @@ class TestType(MockProgramTestCase):
             self.prog.array_type(self.prog.int_type("int", 4, True), 10),
             "[1]",
         )
+
+        array_type = self.prog.struct_type(
+            "array",
+            1024,
+            (
+                TypeMember(
+                    self.prog.array_type(self.prog.int_type("int", 4, True), 256),
+                    "a",
+                    0,
+                ),
+            ),
+        )
+        self.assertEqual(offsetof(array_type, "a[10]"), 40)
+        self.assertEqual(offsetof(array_type, "a[0x10]"), 64)
+        self.assertEqual(offsetof(array_type, "a[0xff]"), 1020)
 
     def test_enum(self):
         t = self.prog.enum_type(
@@ -796,6 +989,34 @@ class TestType(MockProgramTestCase):
         self.assertEqual(sizeof(t), 8)
 
         self.assertRaises(TypeError, self.prog.pointer_type, 4)
+        self.assertRaisesRegex(
+            AttributeError, "does not have a name", getattr, t, "name"
+        )
+
+    def test_pointer_name(self):
+        int_type = self.prog.int_type("i32", 4, True)
+        t = self.prog.pointer_type(int_type, name="&i32")
+        self.assertEqual(t.kind, TypeKind.POINTER)
+        self.assertEqual(t.name, "&i32")
+        self.assertIdentical(t.type, int_type)
+        self.assertEqual(
+            repr(t),
+            "prog.pointer_type(name='&i32', type=prog.int_type(name='i32', size=4, is_signed=True))",
+        )
+
+        self.assertEqual(t._ptr, self.prog.pointer_type(int_type, name="&i32")._ptr)
+        self.assertNotEqual(
+            t._ptr, self.prog.pointer_type(int_type, name="&mut i32")._ptr
+        )
+        self.assertNotEqual(t._ptr, self.prog.pointer_type(int_type)._ptr)
+
+        self.assertRaisesRegex(
+            TypeError,
+            "name must be str or None",
+            self.prog.pointer_type,
+            int_type,
+            name=1,
+        )
 
     def test_pointer_byteorder(self):
         self.assertIdentical(
@@ -1203,6 +1424,59 @@ class TestTypeMember(MockProgramTestCase):
 
         m = TypeMember(lambda: None)
         self.assertRaises(TypeError, getattr, m, "type")
+
+    def test_callable_reentrant(self):
+        # Test a callable that reenters the object evaluation.
+        class Callable:
+            def __init__(self2):
+                self2.first = True
+
+            def __call__(self2):
+                if self2.first:
+                    self2.first = False
+                    member.object
+                return Object(self.prog, self.prog.int_type("int", 4, True))
+
+        member = TypeMember(Callable())
+        self.assertIdentical(
+            member.object, Object(self.prog, self.prog.int_type("int", 4, True))
+        )
+
+    def test_thunk_reentrant(self):
+        # Test a callable that reenters the object evaluation through the
+        # drgn_lazy_object thunk rather than the callable directly.
+        class Callable:
+            def __init__(self2):
+                self2.first = True
+
+            def __call__(self2):
+                if self2.first:
+                    self2.first = False
+                    member.object
+                return Object(self.prog, self.prog.int_type("int", 4, True))
+
+        member = self.prog.struct_type("foo", 8, [TypeMember(Callable())]).members[0]
+        self.assertIdentical(
+            member.object, Object(self.prog, self.prog.int_type("int", 4, True))
+        )
+
+    def test_callable_reentrant_finalizer(self):
+        # Test a callable that reenters the object evaluation while it is being
+        # finalized.
+        class Callable:
+            def __call__(self2):
+                return Object(self.prog, self.prog.int_type("int", 4, True))
+
+        obj = Callable()
+        member = TypeMember(obj)
+        # The weakref callback reenters the object evaluation when the callable
+        # is finalized.
+        ref = weakref.ref(obj, lambda _: member.object)  # noqa: F841
+        del obj
+
+        self.assertIdentical(
+            member.object, Object(self.prog, self.prog.int_type("int", 4, True))
+        )
 
     def test_repr(self):
         m = TypeMember(self.prog.void_type, name="foo")

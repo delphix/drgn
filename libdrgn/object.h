@@ -69,6 +69,13 @@ static inline bool drgn_value_zalloc(uint64_t size, union drgn_value *value_ret,
 struct drgn_error *drgn_object_is_zero(const struct drgn_object *obj,
 				       bool *ret);
 
+/**
+ * Like @ref drgn_object_is_zero(), but also returns true for incomplete
+ * objects.
+ */
+struct drgn_error *
+drgn_object_is_zero_or_incomplete(const struct drgn_object *obj, bool *ret);
+
 /** Type-related fields from @ref drgn_object. */
 struct drgn_object_type {
 	struct drgn_type *type;
@@ -431,6 +438,16 @@ struct drgn_error *drgn_op_sub_pointers(struct drgn_object *res,
 					uint64_t referenced_size,
 					const struct drgn_object *lhs,
 					const struct drgn_object *rhs);
+
+/**
+ * Get the index of the active variant of a discriminated union @ref
+ * drgn_object (see @ref drgn_object_variant()).
+ *
+ * @param[out] ret Returned member index.
+ * @return @c NULL on success, an error with code @ref DRGN_ERROR_LOOKUP if no
+ * variant is active, other non-@c NULL on other errors.
+ */
+struct drgn_error *drgn_object_variant_index(const struct drgn_object *obj, size_t *ret);
 
 /** @} */
 

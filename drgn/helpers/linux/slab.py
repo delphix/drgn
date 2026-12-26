@@ -46,7 +46,7 @@ from drgn import (
 from drgn.helpers import ValidationError
 from drgn.helpers.common.format import escape_ascii_string
 from drgn.helpers.common.prog import takes_program_or_default
-from drgn.helpers.linux.cpumask import for_each_online_cpu
+from drgn.helpers.linux.cpumask import for_each_possible_cpu
 from drgn.helpers.linux.list import list_for_each_entry, validate_list_for_each_entry
 from drgn.helpers.linux.mm import (
     PageSlab,
@@ -376,7 +376,10 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
             self._per_node_to_node: Callable[[Object], Object] = (
                 lambda per_node: per_node
             )
-            return self._slab_cache.node[: nr_node_ids(self._prog)]
+            # The entry of a node without memory is NULL.
+            return filter(
+                None, self._slab_cache.node[: nr_node_ids(self._prog)].read_()
+            )
         self._per_node_to_node = lambda per_node: per_node.node.read_()
         return per_node[: nr_node_ids(self._prog)]
 
@@ -493,9 +496,13 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
 
         return _try_hardened_freelist_dereference
 
-    @staticmethod
-    def _sheaf_get_objects(sheaf: Object, result: Set[int]) -> None:
-        for object in sheaf.objects[: sheaf.size]:
+    def _sheaf_get_objects(self, sheaf: Object, result: Set[int]) -> None:
+        size = sheaf.size.value_()
+        if size > self._slab_cache.sheaf_capacity:
+            raise SlabCorruptionError(
+                f"{_slab_cache_name(self._slab_cache)} sheaf contains {size} objects"
+            )
+        for object in sheaf.objects[:size]:
             result.add(object.value_())
 
     def _sheaves_full_objects(self) -> Set[int]:
@@ -582,7 +589,7 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
         else:
             if cpu_sheaves:
                 try:
-                    for cpu in for_each_online_cpu(self._prog):
+                    for cpu in for_each_possible_cpu(self._prog):
                         pcs = per_cpu_ptr(cpu_sheaves, cpu)
                         main = pcs.main.read_()
                         if main:
@@ -617,7 +624,7 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
             # page *page`.
             cpu_slab_member = "slab" if hasattr(cpu_slab, "slab") else "page"
             try:
-                for cpu in for_each_online_cpu(self._prog):
+                for cpu in for_each_possible_cpu(self._prog):
                     this_cpu_slab = per_cpu_ptr(cpu_slab, cpu)
                     slab = this_cpu_slab.member_(cpu_slab_member).read_()
                     if slab and slab.slab_cache == self._slab_cache:
@@ -670,16 +677,6 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
         # but it is an alias of struct page::slab_list.)
         slab_list_member = "slab_list" if slab_type.has_member("slab_list") else "lru"
         for per_node in self._for_each_per_node():
-            node = self._per_node_to_node(per_node)
-            try:
-                nr_slabs = node.nr_slabs
-            except AttributeError:
-                raise ValueError(
-                    "slab_cache_usage() requires CONFIG_SLUB_DEBUG enabled in the kernel"
-                ) from None
-            num_slabs += nr_slabs.counter.value_()
-            num_objs += node.total_objects.counter.value_()
-
             barn = self._per_node_to_barn(per_node)
             if barn:
                 for sheaf in validate_list_for_each_entry(
@@ -688,6 +685,19 @@ class _SlabCacheHelperSlub(_SlabCacheHelper):
                     "barn_list",
                 ):
                     free_objs += sheaf.size.value_()
+
+            node = self._per_node_to_node(per_node)
+            # Since Linux 7.1, a node without memory can still have a barn.
+            if not node:
+                continue
+            try:
+                nr_slabs = node.nr_slabs
+            except AttributeError:
+                raise ValueError(
+                    "slab_cache_usage() requires CONFIG_SLUB_DEBUG enabled in the kernel"
+                ) from None
+            num_slabs += nr_slabs.counter.value_()
+            num_objs += node.total_objects.counter.value_()
 
             # This is racy. On live kernels, we retry a limited number of times.
             for attempts_remaining in range(num_attempts, -1, -1):
@@ -785,7 +795,7 @@ class _SlabCacheHelperSlab(_SlabCacheHelper):
         array_caches: Set[int] = set()
 
         cpu_cache = self._slab_cache.cpu_cache.read_()
-        for cpu in for_each_online_cpu(self._prog):
+        for cpu in for_each_possible_cpu(self._prog):
             self._slab_add_array_cache(array_caches, per_cpu_ptr(cpu_cache, cpu))
 
         nodes = self._slab_cache.node
