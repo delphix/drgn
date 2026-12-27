@@ -168,8 +168,11 @@ drgn_namespace_dwarf_index_init(struct drgn_namespace_dwarf_index *dindex,
 	dindex->saved_err = NULL;
 }
 
+// Deinitialize one namespace, pushing its children onto a stack threaded
+// through their parent pointers, which are dead once we're tearing down.
 static void
-drgn_namespace_dwarf_index_deinit(struct drgn_namespace_dwarf_index *dindex)
+drgn_namespace_dwarf_index_deinit_one(struct drgn_namespace_dwarf_index *dindex,
+				      struct drgn_namespace_dwarf_index **stack)
 {
 	drgn_error_destroy(dindex->saved_err);
 	array_for_each(tag_map, dindex->map) {
@@ -178,10 +181,26 @@ drgn_namespace_dwarf_index_deinit(struct drgn_namespace_dwarf_index *dindex)
 		drgn_dwarf_index_die_map_deinit(tag_map);
 	}
 	hash_table_for_each(drgn_namespace_table, it, &dindex->children) {
-		drgn_namespace_dwarf_index_deinit(*it.entry);
-		free(*it.entry);
+		(*it.entry)->parent = *stack;
+		*stack = *it.entry;
 	}
 	drgn_namespace_table_deinit(&dindex->children);
+}
+
+static void
+drgn_namespace_dwarf_index_deinit(struct drgn_namespace_dwarf_index *dindex)
+{
+	// Namespaces can be nested arbitrarily deeply, so do this iteratively
+	// instead of recursively. Note that dindex itself is not freed; only
+	// its descendants are.
+	struct drgn_namespace_dwarf_index *stack = NULL;
+	drgn_namespace_dwarf_index_deinit_one(dindex, &stack);
+	while (stack) {
+		struct drgn_namespace_dwarf_index *ns = stack;
+		stack = ns->parent;
+		drgn_namespace_dwarf_index_deinit_one(ns, &stack);
+		free(ns);
+	}
 }
 
 void drgn_dwarf_info_init(struct drgn_debug_info *dbinfo)
@@ -192,7 +211,6 @@ void drgn_dwarf_info_init(struct drgn_debug_info *dbinfo)
 	dbinfo->dwarf.global.parent = NULL;
 	drgn_dwarf_base_type_map_init(&dbinfo->dwarf.base_types);
 	drgn_dwarf_specification_map_init(&dbinfo->dwarf.specifications);
-	free(dbinfo->dwarf.index_cu_lookup);
 	drgn_dwarf_index_cu_vector_init(&dbinfo->dwarf.index_cus);
 	drgn_dwarf_type_map_init(&dbinfo->dwarf.types);
 	drgn_dwarf_type_map_init(&dbinfo->dwarf.cant_be_incomplete_array_types);
@@ -208,6 +226,7 @@ void drgn_dwarf_info_deinit(struct drgn_debug_info *dbinfo)
 {
 	drgn_dwarf_type_map_deinit(&dbinfo->dwarf.cant_be_incomplete_array_types);
 	drgn_dwarf_type_map_deinit(&dbinfo->dwarf.types);
+	free(dbinfo->dwarf.index_cu_lookup);
 	vector_for_each(drgn_dwarf_index_cu_vector, cu,
 			&dbinfo->dwarf.index_cus)
 		drgn_dwarf_index_cu_deinit(cu);
@@ -630,7 +649,8 @@ drgn_dwarf_index_read_file(struct drgn_elf_file *file,
 	for (int scn = 0; scn < DRGN_SECTION_INDEX_NUM_DWARF_INDEX; scn++) {
 		if (file->scns[scn]) {
 			Elf_Data *data;
-			err = drgn_elf_file_read_section(file, scn, &data);
+			err = drgn_elf_file_read_cached_section(file, scn,
+								&data);
 			if (err)
 				return err;
 		}
@@ -1064,7 +1084,8 @@ read_abbrev_decl(struct drgn_elf_file_section_buffer *buffer,
 		if (insn != 0) {
 			if (insn <= INSN_MAX_SKIP) {
 				if (last_insn + insn <= INSN_MAX_SKIP) {
-					*uint8_vector_last(insns) += insn;
+					last_insn += insn;
+					*uint8_vector_last(insns) = last_insn;
 					continue;
 				} else if (last_insn < INSN_MAX_SKIP) {
 					insn = last_insn + insn - INSN_MAX_SKIP;
@@ -2137,10 +2158,13 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 
 	struct drgn_error *err = NULL;
 	size_t new_cus_size;
+	int num_threads;
 	#pragma omp parallel num_threads(drgn_num_threads)
 	{
 		struct drgn_error *thread_err = NULL;
 		int thread_num = omp_get_thread_num();
+		if (thread_num == 0)
+			num_threads = omp_get_num_threads();
 
 		// Enumerate CUs in new modules.
 		struct drgn_dwarf_index_cu_vector *cus, *partial_units;
@@ -2177,14 +2201,13 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 		// Merge the per-thread CUs into dbinfo (and free them). Partial
 		// units are placed at the end and excluded from new_cus_size so
 		// that they are not indexed.
-		#pragma omp master
-		{
+		if (thread_num == 0) {
 			if (!err) {
 				size_t cus_pos = new_cus_size =
 					drgn_dwarf_index_cu_vector_size(&dbinfo->dwarf.index_cus);
 				size_t new_partial_units =
 					drgn_dwarf_index_cu_vector_size(&partial_units0);
-				for (int i = 0; i < drgn_num_threads - 1; i++) {
+				for (int i = 0; i < num_threads - 1; i++) {
 					new_cus_size += drgn_dwarf_index_cu_vector_size(&threads[i].cus);
 					new_partial_units += drgn_dwarf_index_cu_vector_size(&threads[i].partial_units);
 				}
@@ -2198,7 +2221,7 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 						drgn_dwarf_index_cus_merge_partial(&dbinfo->dwarf.index_cus,
 										   &partial_units0,
 										   &partial_pos);
-						for (int i = 0; i < drgn_num_threads - 1; i++) {
+						for (int i = 0; i < num_threads - 1; i++) {
 							drgn_dwarf_index_cus_merge(&dbinfo->dwarf.index_cus,
 										   &threads[i].cus,
 										   &threads[i].partial_units,
@@ -2211,7 +2234,7 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 				}
 			}
 			if (err) {
-				for (int i = 0; i < drgn_num_threads - 1; i++) {
+				for (int i = 0; i < num_threads - 1; i++) {
 					drgn_dwarf_index_cu_vector_deinit(&threads[i].partial_units);
 					drgn_dwarf_index_cu_vector_deinit(&threads[i].cus);
 				}
@@ -2230,8 +2253,8 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 
 		// Update the CU lookup table. This can be done by one thread in
 		// parallel with reading CUs.
-		#pragma omp master
-		if (drgn_dwarf_index_cu_vector_size(&dbinfo->dwarf.index_cus)
+		if (thread_num == 0
+		    && drgn_dwarf_index_cu_vector_size(&dbinfo->dwarf.index_cus)
 		    > dbinfo->dwarf.global.cus_indexed) {
 			struct drgn_dwarf_index_cu_lookup *lookup =
 				realloc_array(dbinfo->dwarf.index_cu_lookup,
@@ -2324,9 +2347,8 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 
 		// Merge the per-thread specification maps into dbinfo (and free
 		// them).
-		#pragma omp master
-		{
-			for (int i = 0; i < drgn_num_threads - 1; i++) {
+		if (thread_num == 0) {
+			for (int i = 0; i < num_threads - 1; i++) {
 				err = drgn_dwarf_specification_map_merge(&dbinfo->dwarf.specifications,
 									 &threads[i].specifications,
 									 err);
@@ -2373,14 +2395,14 @@ drgn_dwarf_index_update(struct drgn_debug_info *dbinfo)
 		#pragma omp for schedule(dynamic) nowait
 		for (size_t i = 0; i <= array_size(dbinfo->dwarf.global.map); i++) {
 			if (i < array_size(dbinfo->dwarf.global.map)) {
-				for (int j = 0; j < drgn_num_threads - 1; j++) {
+				for (int j = 0; j < num_threads - 1; j++) {
 					thread_err =
 						drgn_dwarf_index_die_map_merge(&dbinfo->dwarf.global.map[i],
 									       &threads[j].map[i],
 									       thread_err);
 				}
 			} else {
-				for (int j = 0; j < drgn_num_threads - 1; j++) {
+				for (int j = 0; j < num_threads - 1; j++) {
 					thread_err =
 						drgn_dwarf_base_type_map_merge(&dbinfo->dwarf.base_types,
 									       &threads[j].base_types,
@@ -2459,12 +2481,14 @@ static struct drgn_error *index_namespace_impl(struct drgn_namespace_dwarf_index
 	}
 
 	err = NULL;
+	int num_threads;
 	#pragma omp parallel num_threads(drgn_num_threads)
 	{
 		struct drgn_error *thread_err = NULL;
 		struct drgn_dwarf_index_die_map *map;
 		int thread_num = omp_get_thread_num();
 		if (thread_num == 0) {
+			num_threads = omp_get_num_threads();
 			map = ns->map;
 		} else {
 			array_for_each(tag_map, maps[thread_num - 1])
@@ -2499,7 +2523,7 @@ static struct drgn_error *index_namespace_impl(struct drgn_namespace_dwarf_index
 
 		#pragma omp for schedule(dynamic) nowait
 		for (size_t i = 0; i < array_size(ns->map); i++) {
-			for (int j = 0; j < drgn_num_threads - 1; j++) {
+			for (int j = 0; j < num_threads - 1; j++) {
 				thread_err =
 					drgn_dwarf_index_die_map_merge(&ns->map[i],
 								       &maps[j][i],
@@ -2738,9 +2762,47 @@ static struct drgn_error *drgn_language_from_die(Dwarf_Die *die, bool fall_back,
 	case DW_LANG_C_plus_plus_14:
 		*ret = &drgn_language_cpp;
 		break;
+	case DW_LANG_Rust:
+		*ret = &drgn_language_rust;
+		break;
 	default:
 		*ret = fall_back ? &drgn_default_language : NULL;
 		break;
+	}
+	return NULL;
+}
+
+static const struct drgn_language *
+main_language_in_namespace(struct drgn_namespace_dwarf_index *ns,
+			   bool need_main_subprogram)
+{
+	struct drgn_error *err;
+	struct drgn_dwarf_index_iterator it;
+	const enum drgn_dwarf_index_tag tag = DRGN_DWARF_INDEX_subprogram;
+	err = drgn_dwarf_index_iterator_init(&it, ns, "main", strlen("main"),
+					     &tag, 1);
+	if (err) {
+		drgn_error_destroy(err);
+		return NULL;
+	}
+	Dwarf_Die die;
+	while (drgn_dwarf_index_iterator_next(&it, &die, NULL)) {
+		Dwarf_Attribute attr_mem, *attr;
+		bool main_subprogram;
+		if (need_main_subprogram &&
+		    (!(attr = dwarf_attr_integrate(&die, DW_AT_main_subprogram,
+						   &attr_mem)) ||
+		     dwarf_formflag(attr, &main_subprogram) ||
+		     !main_subprogram))
+			continue;
+		const struct drgn_language *lang;
+		err = drgn_language_from_die(&die, false, &lang);
+		if (err) {
+			drgn_error_destroy(err);
+			continue;
+		}
+		if (lang)
+			return lang;
 	}
 	return NULL;
 }
@@ -2749,22 +2811,29 @@ const struct drgn_language *
 drgn_debug_info_main_language(struct drgn_debug_info *dbinfo)
 {
 	struct drgn_error *err;
-	struct drgn_dwarf_index_iterator it;
-	const enum drgn_dwarf_index_tag tag = DRGN_DWARF_INDEX_subprogram;
-	err = drgn_dwarf_index_iterator_init(&it, &dbinfo->dwarf.global, "main",
-					     strlen("main"), &tag, 1);
+	struct drgn_namespace_dwarf_index *global = &dbinfo->dwarf.global;
+	const struct drgn_language *lang =
+		main_language_in_namespace(global, false);
+	if (lang)
+		return lang;
+
+	// Rust's main function is in the top-level namespace of the crate and
+	// has DW_AT_main_subprogram.
+	err = index_namespace(global);
 	if (err) {
 		drgn_error_destroy(err);
 		return NULL;
 	}
-	Dwarf_Die die;
-	while (drgn_dwarf_index_iterator_next(&it, &die, NULL)) {
-		const struct drgn_language *lang;
-		err = drgn_language_from_die(&die, false, &lang);
+	hash_table_for_each(drgn_dwarf_index_die_map, it,
+			    &global->map[DRGN_DWARF_INDEX_namespace]) {
+		struct drgn_namespace_dwarf_index *ns;
+		err = drgn_namespace_find_child(global, it.entry->key.str,
+						it.entry->key.len, &ns);
 		if (err) {
 			drgn_error_destroy(err);
 			continue;
 		}
+		lang = main_language_in_namespace(ns, true);
 		if (lang)
 			return lang;
 	}
@@ -2876,8 +2945,19 @@ drgn_dwarf_die_iterator_next(struct drgn_dwarf_die_iterator *it, bool children,
 				*TOP() = die;
 				return NULL;
 			} else if (r > 0) {
-				if (!die.addr)
+				if (!die.addr) {
+					/*
+					 * We reached the end of the unit and
+					 * there was no null terminator.
+					 */
+					if (subtree > 0) {
+						dwarf_die_vector_resize(&it->dies,
+									subtree);
+						return &drgn_stop;
+					}
+					dwarf_die_vector_resize(&it->dies, 1);
 					goto next_unit;
+				}
 				/*
 				 * The previous DIE is the last child of its
 				 * parent.
@@ -3053,19 +3133,21 @@ struct drgn_error *drgn_module_find_dwarf_scopes(struct drgn_module *module,
 	 * over all of its children until we find a more specific DIE, then we
 	 * descend into that one.
 	 *
-	 * We only want to descend into children DIEs when the last DIE
-	 * contained the PC, which is when size(it.dies) == subtree.
+	 * Descend into children DIEs when the last DIE contained the PC or is
+	 * a namespace. Namespaces may have no address range even when their
+	 * children contain the PC.
 	 */
-	while (!(err = drgn_dwarf_die_iterator_next(&it,
-						    dwarf_die_vector_size(&it.dies)
-						    == subtree,
+	bool children = true;
+	while (!(err = drgn_dwarf_die_iterator_next(&it, children,
 						    subtree))) {
-		int r = dwarf_haspc(dwarf_die_vector_last(&it.dies), pc);
+		Dwarf_Die *die = dwarf_die_vector_last(&it.dies);
+		int r = dwarf_haspc(die, pc);
 		if (r > 0) {
 			subtree = dwarf_die_vector_size(&it.dies);
 		} else if (r < 0) {
 			return drgn_error_libdw();
 		}
+		children = r > 0 || dwarf_tag(die) == DW_TAG_namespace;
 	}
 	if (err != &drgn_stop)
 		return err;
@@ -3077,30 +3159,12 @@ struct drgn_error *drgn_module_find_dwarf_scopes(struct drgn_module *module,
 struct drgn_error *drgn_find_die_ancestors(Dwarf_Die *die, Dwarf_Die **dies_ret,
 					   size_t *length_ret)
 {
-	Dwarf *dwarf = dwarf_cu_getdwarf(die->cu);
-	if (!dwarf)
-		return drgn_error_libdw();
-
 	VECTOR(dwarf_die_vector, dies);
 	Dwarf_Die *cu_die = dwarf_die_vector_append_entry(&dies);
 	if (!cu_die)
 		return &drgn_enomem;
-
-	Dwarf_Half cu_version;
-	Dwarf_Off type_offset;
-	if (!dwarf_cu_die(die->cu, cu_die, &cu_version, NULL, NULL, NULL, NULL,
-			  &type_offset))
+	if (!dwarf_cu_die(die->cu, cu_die, NULL, NULL, NULL, NULL, NULL, NULL))
 		return drgn_error_libdw();
-	Dwarf_Off cu_die_offset = dwarf_dieoffset(cu_die);
-	bool debug_types = cu_version == 4 && type_offset != 0;
-	Dwarf_Off next_cu_offset;
-	uint64_t type_signature;
-	if (dwarf_next_unit(dwarf, cu_die_offset - dwarf_cuoffset(cu_die),
-			    &next_cu_offset, NULL, NULL, NULL, NULL, NULL,
-			    debug_types ? &type_signature : NULL, NULL))
-		return drgn_error_libdw();
-	const unsigned char *cu_end =
-		(unsigned char *)cu_die->addr - cu_die_offset + next_cu_offset;
 
 #define TOP() (dwarf_die_vector_last(&dies))
 	while ((char *)TOP()->addr <= (char *)die->addr) {
@@ -3156,7 +3220,11 @@ struct drgn_error *drgn_find_die_ancestors(Dwarf_Die *die, Dwarf_Die **dies_ret,
 			 * Instead, we found the end of the top DIE.
 			 */
 			unsigned char *addr = attr.valp;
-			if (!addr || addr >= cu_end)
+			/*
+			 * We never need to go past the target DIE. This also
+			 * ensures that addr is in bounds.
+			 */
+			if (!addr || addr > (unsigned char *)die->addr)
 				goto not_found;
 
 			/*
@@ -3177,7 +3245,8 @@ struct drgn_error *drgn_find_die_ancestors(Dwarf_Die *die, Dwarf_Die **dies_ret,
 				 */
 				new_size--;
 				addr++;
-				if (new_size <= 1 || addr >= cu_end)
+				if (new_size <= 1
+				    || addr > (unsigned char *)die->addr)
 					goto not_found;
 			}
 
@@ -3237,7 +3306,9 @@ static struct drgn_error *drgn_dwarf_next_addrx(struct binary_buffer *bb,
 						 "indirect address without .debug_addr section");
 		}
 		Elf_Data *data;
-		err = drgn_elf_file_read_section(file, DRGN_SCN_DEBUG_ADDR, &data);
+		err = drgn_elf_file_read_cached_section(file,
+							DRGN_SCN_DEBUG_ADDR,
+							&data);
 		if (err)
 			return err;
 
@@ -3316,7 +3387,8 @@ static struct drgn_error *drgn_dwarf_read_loclistx(struct drgn_elf_file *file,
 					 "DW_FORM_loclistx without .debug_loclists section");
 	}
 	Elf_Data *data;
-	err = drgn_elf_file_read_section(file, DRGN_SCN_DEBUG_LOCLISTS, &data);
+	err = drgn_elf_file_read_cached_section(file, DRGN_SCN_DEBUG_LOCLISTS,
+						&data);
 	if (err)
 		return err;
 
@@ -3924,8 +3996,10 @@ addr:
 			 * case.
 			 */
 			if (drgn_module_contains_address(ctx->file->module,
-					uvalue + ctx->file->module->debug_file_bias))
-				uvalue += ctx->file->module->debug_file_bias;
+					uvalue + ctx->file->module->debug_file_bias)) {
+				uvalue = (uvalue + ctx->file->module->debug_file_bias)
+					 & address_mask;
+			}
 			PUSH(uvalue);
 			break;
 		case DW_OP_const1u:
@@ -4132,7 +4206,7 @@ deref:
 				drgn_register_state_get_cfa(ctx->regs);
 			if (!cfa.has_value)
 				return &drgn_not_found;
-			PUSH(cfa.value);
+			PUSH_MASK(cfa.value);
 			break;
 		}
 		/* Arithmetic and logical operations. */
@@ -4160,12 +4234,12 @@ deref:
 			break;
 		case DW_OP_div: {
 			CHECK(2);
-			if (ELEM(0) == 0) {
+			int64_t divisor = truncate_signed(ELEM(0), address_bits);
+			if (divisor == 0) {
 				return binary_buffer_error(&ctx->bb,
 							   "division by zero in DWARF expression");
 			}
 			int64_t dividend = truncate_signed(ELEM(1), address_bits);
-			int64_t divisor = truncate_signed(ELEM(0), address_bits);
 			if (dividend == INT64_MIN && divisor == -1)
 				ELEM(1) = INT64_MIN & address_mask;
 			else
@@ -4533,6 +4607,20 @@ static int dwarf_flag_integrate(Dwarf_Die *die, unsigned int name, bool *ret)
 	return dwarf_formflag(attr, ret);
 }
 
+static int dwarf_bytesize64(Dwarf_Die *die, uint64_t *ret)
+{
+	Dwarf_Attribute attr_mem, *attr;
+
+	if (!(attr = dwarf_attr_integrate(die, DW_AT_byte_size, &attr_mem)))
+		return 1;
+
+	Dwarf_Word tmp;
+	if (dwarf_formudata(attr, &tmp))
+		return -1;
+	*ret = tmp;
+	return 0;
+}
+
 struct drgn_error *drgn_dwarf_type_alignment(struct drgn_type *type,
 					     uint64_t *ret)
 {
@@ -4685,6 +4773,16 @@ drgn_object_from_dwarf_enumerator(struct drgn_debug_info *dbinfo,
 	err = drgn_type_from_dwarf(dbinfo, file, die, &qualified_type);
 	if (err)
 		return err;
+	// The DWARF index doesn't check for DW_AT_declaration on
+	// DW_TAG_enumeration_type DIEs when indexing their DW_TAG_enumerator
+	// children (because that would be malformed). As a result,
+	// drgn_type_from_dwarf() (which honors DW_AT_declaration and follows
+	// DW_AT_specification/DW_AT_signature) may return a type that disagrees
+	// with the DWARF index for such a malformed DIE: an enum type that does
+	// not contain the expected enumerator or a completely different kind of
+	// type.
+	if (drgn_type_kind(qualified_type.type) != DRGN_TYPE_ENUM)
+		return &drgn_not_found;
 	const struct drgn_type_enumerator *enumerators =
 		drgn_type_enumerators(qualified_type.type);
 	size_t num_enumerators = drgn_type_num_enumerators(qualified_type.type);
@@ -4701,7 +4799,7 @@ drgn_object_from_dwarf_enumerator(struct drgn_debug_info *dbinfo,
 							0);
 		}
 	}
-	UNREACHABLE();
+	return &drgn_not_found;
 }
 
 static struct drgn_error *
@@ -5078,8 +5176,9 @@ reg:
 	if (bit_pos < type.bit_size || (bit_offset < 0 && !value_buf)) {
 absent:
 		if (dwarf_tag(die) == DW_TAG_template_value_parameter) {
-			return drgn_error_create(DRGN_ERROR_BAD_DATA,
-						 "DW_AT_template_value_parameter is missing value");
+			err = drgn_error_create(DRGN_ERROR_BAD_DATA,
+						"DW_AT_template_value_parameter is missing value");
+			goto out;
 		}
 		drgn_object_set_absent_internal(ret, &type, absence_reason);
 		err = NULL;
@@ -5356,10 +5455,17 @@ drgn_base_type_from_dwarf(struct drgn_debug_info *dbinfo,
 		return drgn_error_create(DRGN_ERROR_BAD_DATA,
 					 "DW_TAG_base_type has missing or invalid DW_AT_encoding");
 	}
-	int size = dwarf_bytesize(die);
-	if (size == -1) {
+	uint64_t size;
+	if (dwarf_bytesize64(die, &size)) {
 		return drgn_error_create(DRGN_ERROR_BAD_DATA,
 					 "DW_TAG_base_type has missing or invalid DW_AT_byte_size");
+	}
+
+	/* Rust's unit type, (), is a zero-sized base type. Represent it as an empty structure. */
+	if (size == 0) {
+		_cleanup_(drgn_compound_type_builder_deinit) struct drgn_compound_type_builder builder;
+		drgn_compound_type_builder_init(&builder, dbinfo->prog, DRGN_TYPE_STRUCT);
+		return drgn_compound_type_create(&builder, name, 0, true, lang, ret);
 	}
 
 	enum drgn_byte_order byte_order;
@@ -5901,6 +6007,174 @@ drgn_parse_template_parameter_pack(struct drgn_debug_info *dbinfo,
 	return NULL;
 }
 
+/*
+ * Parse a DW_AT_discr_value with the signedness and size of the discriminant
+ * type. If the value doesn't fit in 64 bits, sets *fits_ret to false.
+ */
+static struct drgn_error *parse_discr_value(Dwarf_Attribute *attr, struct drgn_type *discr_type, bool little_endian,
+					    union drgn_type_discriminant *ret, bool *fits_ret)
+{
+	bool is_signed = drgn_type_is_signed(discr_type);
+	uint64_t size = drgn_type_size(discr_type);
+	Dwarf_Block block;
+	uint64_t uvalue;
+	*fits_ret = true;
+	if (dwarf_formblock(attr, &block) == 0) {
+		if (block.length == 0)
+			goto invalid;
+		*fits_ret = deserialize_int64(block.data, block.length, little_endian, is_signed, &uvalue);
+	} else if (is_signed) {
+		Dwarf_Sword svalue;
+		if (dwarf_formsdata(attr, &svalue))
+			goto invalid;
+		uvalue = svalue;
+	} else if (dwarf_formudata(attr, &uvalue)) {
+		goto invalid;
+	}
+	if (size > 0 && size < 8)
+		uvalue = is_signed ? truncate_signed(uvalue, 8 * size) : truncate_unsigned(uvalue, 8 * size);
+	ret->uvalue = uvalue;
+	return NULL;
+
+invalid:
+	return drgn_error_create(DRGN_ERROR_BAD_DATA, "DW_TAG_variant has invalid DW_AT_discr_value");
+}
+
+struct drgn_dwarf_variant {
+	Dwarf_Die member;
+	union drgn_type_discriminant discr;
+	bool is_default;
+};
+
+DEFINE_VECTOR(drgn_dwarf_variant_vector, struct drgn_dwarf_variant);
+
+/*
+ * Get the only member of a DW_TAG_variant. Returns &drgn_not_found if it
+ * doesn't have exactly one member.
+ */
+static struct drgn_error *get_variant_member(Dwarf_Die *die, Dwarf_Die *ret)
+{
+	ret->addr = NULL;
+	Dwarf_Die child;
+	int r = dwarf_child(die, &child);
+	while (r == 0) {
+		switch (dwarf_tag(&child)) {
+		case DW_TAG_member:
+			if (ret->addr)
+				return &drgn_not_found;
+			*ret = child;
+			break;
+		case DW_TAG_variant_part:
+			return &drgn_not_found;
+		default:
+			break;
+		}
+		r = dwarf_siblingof(&child, &child);
+	}
+	if (r < 0)
+		return drgn_error_create(DRGN_ERROR_BAD_DATA, "libdw could not parse DIE children");
+	return ret->addr ? NULL : &drgn_not_found;
+}
+
+/*
+ * Parse a DW_TAG_variant_part that is the only member of a structure into a
+ * union of the variants. If the variant part has a usable discriminant, the
+ * union is a discriminated union, and the discriminant is the first member.
+ * Returns &drgn_not_found if a variant doesn't have exactly one member or the
+ * variant part has members other than the discriminant.
+ */
+static struct drgn_error *
+parse_variant_part(struct drgn_debug_info *dbinfo, struct drgn_elf_file *file, Dwarf_Die *die,
+		   const struct drgn_language *lang, bool little_endian, struct drgn_compound_type_builder *builder)
+{
+	struct drgn_error *err;
+
+	Dwarf_Attribute attr_mem, *attr;
+	Dwarf_Die discr_die = {};
+	if ((attr = dwarf_attr_integrate(die, DW_AT_discr, &attr_mem)) && !dwarf_formref_die(attr, &discr_die))
+		return drgn_error_create(DRGN_ERROR_BAD_DATA, "DW_TAG_variant_part has invalid DW_AT_discr");
+
+	struct drgn_type *discr_type = NULL;
+	if (discr_die.addr) {
+		struct drgn_qualified_type qualified_type;
+		err = drgn_type_from_dwarf_attr(dbinfo, file, &discr_die, lang, false, false, NULL, &qualified_type);
+		if (err)
+			return err;
+		discr_type = drgn_underlying_type(qualified_type.type);
+		if (drgn_type_kind(discr_type) != DRGN_TYPE_INT)
+			discr_type = NULL;
+	}
+
+	VECTOR(drgn_dwarf_variant_vector, variants);
+	size_t num_defaults = 0;
+	Dwarf_Die child;
+	int r = dwarf_child(die, &child);
+	while (r == 0) {
+		switch (dwarf_tag(&child)) {
+		case DW_TAG_member:
+			if (child.addr != discr_die.addr)
+				return &drgn_not_found;
+			break;
+		case DW_TAG_variant: {
+			struct drgn_dwarf_variant *variant = drgn_dwarf_variant_vector_append_entry(&variants);
+			if (!variant)
+				return &drgn_enomem;
+			variant->is_default = false;
+			err = get_variant_member(&child, &variant->member);
+			if (err)
+				return err;
+			if (!discr_type)
+				break;
+			if (dwarf_hasattr_integrate(&child, DW_AT_discr_list)) {
+				discr_type = NULL;
+				break;
+			}
+			attr = dwarf_attr_integrate(&child, DW_AT_discr_value, &attr_mem);
+			if (!attr) {
+				variant->is_default = true;
+				if (++num_defaults > 1)
+					discr_type = NULL;
+				break;
+			}
+			bool fits;
+			err = parse_discr_value(attr, discr_type, little_endian, &variant->discr, &fits);
+			if (err)
+				return err;
+			if (!fits)
+				discr_type = NULL;
+			break;
+		}
+		default:
+			break;
+		}
+		r = dwarf_siblingof(&child, &child);
+	}
+	if (r < 0)
+		return drgn_error_create(DRGN_ERROR_BAD_DATA, "libdw could not parse DIE children");
+
+	builder->kind = DRGN_TYPE_UNION;
+	if (discr_type) {
+		drgn_compound_type_builder_set_discr_union(builder, drgn_type_is_signed(discr_type));
+		err = parse_member(dbinfo, file, &discr_die, little_endian, false, builder);
+		if (err)
+			return err;
+	}
+	vector_for_each(drgn_dwarf_variant_vector, variant, &variants) {
+		err = parse_member(dbinfo, file, &variant->member, little_endian, false, builder);
+		if (err)
+			return err;
+		if (!discr_type)
+			continue;
+		if (variant->is_default)
+			err = drgn_compound_type_builder_add_default_discr(builder);
+		else
+			err = drgn_compound_type_builder_add_discr(builder, variant->discr);
+		if (err)
+			return err;
+	}
+	return NULL;
+}
+
 static struct drgn_error *
 drgn_compound_type_from_dwarf(struct drgn_debug_info *dbinfo,
 			      struct drgn_elf_file *file, Dwarf_Die *die,
@@ -5942,13 +6216,12 @@ drgn_compound_type_from_dwarf(struct drgn_debug_info *dbinfo,
 		struct drgn_compound_type_builder builder;
 	drgn_compound_type_builder_init(&builder, dbinfo->prog, kind);
 
-	int size;
+	uint64_t size;
 	bool little_endian;
 	if (declaration) {
 		size = 0;
 	} else {
-		size = dwarf_bytesize(die);
-		if (size == -1) {
+		if (dwarf_bytesize64(die, &size)) {
 			return drgn_error_format(DRGN_ERROR_BAD_DATA,
 						 "%s has missing or invalid DW_AT_byte_size",
 						 dwarf_tag_str(die, tag_buf));
@@ -5956,8 +6229,9 @@ drgn_compound_type_from_dwarf(struct drgn_debug_info *dbinfo,
 		dwarf_die_is_little_endian(die, false, &little_endian);
 	}
 
-	Dwarf_Die member = {}, child;
+	Dwarf_Die member = {}, variant_part = {}, child;
 	bool first_member = true;
+	size_t num_variant_parts = 0;
 	int r = dwarf_child(die, &child);
 	while (r == 0) {
 		switch (dwarf_tag(&child)) {
@@ -5973,6 +6247,12 @@ drgn_compound_type_from_dwarf(struct drgn_debug_info *dbinfo,
 					first_member = false;
 				}
 				member = child;
+			}
+			break;
+		case DW_TAG_variant_part:
+			if (!declaration) {
+				variant_part = child;
+				num_variant_parts++;
 			}
 			break;
 		case DW_TAG_template_type_parameter:
@@ -6006,6 +6286,10 @@ drgn_compound_type_from_dwarf(struct drgn_debug_info *dbinfo,
 				   kind != DRGN_TYPE_UNION && !first_member,
 				   &builder);
 		if (err)
+			return err;
+	} else if (num_variant_parts == 1) {
+		err = parse_variant_part(dbinfo, file, &variant_part, lang, little_endian, &builder);
+		if (err && err != &drgn_not_found)
 			return err;
 	}
 
@@ -6067,8 +6351,8 @@ enum_compatible_type_fallback(struct drgn_debug_info *dbinfo,
 			      const struct drgn_language *lang,
 			      struct drgn_type **ret)
 {
-	int size = dwarf_bytesize(die);
-	if (size == -1) {
+	uint64_t size;
+	if (dwarf_bytesize64(die, &size)) {
 		return drgn_error_create(DRGN_ERROR_BAD_DATA,
 					 "DW_TAG_enumeration_type has missing or invalid DW_AT_byte_size");
 	}
@@ -6205,11 +6489,20 @@ drgn_pointer_type_from_dwarf(struct drgn_debug_info *dbinfo,
 		return err;
 
 	Dwarf_Attribute attr_mem, *attr;
+	const char *name = NULL;
+	if ((attr = dwarf_attr_integrate(die, DW_AT_name, &attr_mem))) {
+		name = dwarf_formstring(attr);
+		if (!name) {
+			return drgn_error_create(DRGN_ERROR_BAD_DATA,
+						 "DW_TAG_pointer_type has invalid DW_AT_name");
+		}
+	}
+
 	uint64_t size;
 	if ((attr = dwarf_attr_integrate(die, DW_AT_byte_size, &attr_mem))) {
 		Dwarf_Word word;
 		if (dwarf_formudata(attr, &word)) {
-			return drgn_error_format(DRGN_ERROR_BAD_DATA,
+			return drgn_error_create(DRGN_ERROR_BAD_DATA,
 						 "DW_TAG_pointer_type has invalid DW_AT_byte_size");
 		}
 		size = word;
@@ -6231,7 +6524,7 @@ drgn_pointer_type_from_dwarf(struct drgn_debug_info *dbinfo,
 	enum drgn_byte_order byte_order;
 	dwarf_die_byte_order(die, false, &byte_order);
 	return drgn_pointer_type_create(dbinfo->prog, referenced_type, size,
-					byte_order, lang, ret);
+					byte_order, name, lang, ret);
 }
 
 struct array_dimension {
@@ -6634,7 +6927,7 @@ drgn_type_from_dwarf_internal(struct drgn_debug_info *dbinfo,
 	}
 	if (err)
 		return err;
-	if (drgn_type_has_die_addr(ret->type))
+	if (drgn_type_has_die_addr(ret->type) && !drgn_type_die_addr(ret->type))
 		drgn_type_init_die_addr(ret->type, (uintptr_t)die->addr);
 
 	entry.value.type = ret->type;
@@ -6670,11 +6963,9 @@ find_enclosing_namespace(struct drgn_namespace_dwarf_index *global_namespace,
 		*name += 2;
 	}
 
-	const char *template_parameters_start = memchr(*name, '<', *name_len);
-	ptrdiff_t searchable_len =
-		template_parameters_start ?
-				  template_parameters_start - *name:
-				  *name_len;
+	size_t searchable_len = 0;
+	while (searchable_len < *name_len && !strchr("<([&* ", (*name)[searchable_len]))
+		searchable_len++;
 	const char *colons;
 	while ((colons = memmem(*name, searchable_len, "::", 2))) {
 		err = drgn_namespace_find_child(*namespace_ret, *name,
@@ -6779,9 +7070,11 @@ drgn_debug_info_find_object(const char *name, size_t name_len,
 		if (!die_matches_filename(&die, filename))
 			continue;
 		if (dwarf_tag(&die) == DW_TAG_enumeration_type) {
-			return drgn_object_from_dwarf_enumerator(dbinfo, file,
-								 &die, name,
-								 ret);
+			err = drgn_object_from_dwarf_enumerator(dbinfo, file,
+								&die, name,
+								ret);
+			if (err != &drgn_not_found)
+				return err;
 		} else {
 			return drgn_object_from_dwarf(dbinfo, file, &die, NULL,
 						      NULL, NULL, ret);
@@ -7260,9 +7553,11 @@ static struct drgn_error *drgn_parse_dwarf_cfi(struct drgn_dwarf_cfi *cfi,
 
 	drgn_dwarf_cie_vector_shrink_to_fit(&cies);
 	drgn_dwarf_fde_vector_shrink_to_fit(&fdes);
-	qsort(drgn_dwarf_fde_vector_begin(&fdes),
-	      drgn_dwarf_fde_vector_size(&fdes), sizeof(struct drgn_dwarf_fde),
-	      drgn_dwarf_fde_compar);
+	if (!drgn_dwarf_fde_vector_empty(&fdes)) {
+		qsort(drgn_dwarf_fde_vector_begin(&fdes),
+		      drgn_dwarf_fde_vector_size(&fdes),
+		      sizeof(struct drgn_dwarf_fde), drgn_dwarf_fde_compar);
+	}
 	drgn_dwarf_cie_vector_steal(&cies, &cfi->cies, NULL);
 	drgn_dwarf_fde_vector_steal(&fdes, &cfi->fdes, &cfi->num_fdes);
 	return NULL;
