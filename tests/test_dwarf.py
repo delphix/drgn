@@ -8,7 +8,7 @@ import os.path
 import re
 import tempfile
 
-from _drgn_util.elf import PT, SHF, SHT, STB, STT
+from _drgn_util.elf import ET, PT, SHF, SHT, STB, STT
 import drgn
 from drgn import (
     AbsenceReason,
@@ -201,6 +201,22 @@ unsigned_long_long_die = DwarfDie(
         DwarfAttrib(DW_AT.name, DW_FORM.string, "unsigned long long"),
     ),
 )
+u128_die = DwarfDie(
+    DW_TAG.base_type,
+    (
+        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 16),
+        DwarfAttrib(DW_AT.encoding, DW_FORM.data1, DW_ATE.unsigned),
+        DwarfAttrib(DW_AT.name, DW_FORM.string, "u128"),
+    ),
+)
+i128_die = DwarfDie(
+    DW_TAG.base_type,
+    (
+        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 16),
+        DwarfAttrib(DW_AT.encoding, DW_FORM.data1, DW_ATE.signed),
+        DwarfAttrib(DW_AT.name, DW_FORM.string, "i128"),
+    ),
+)
 
 
 labeled_char_die = (DwarfLabel("char_die"), char_die)
@@ -240,6 +256,100 @@ def dwarf_program(
     if segments is not None:
         add_mock_memory_segments(prog, segments)
     return prog
+
+
+def variant_part_test_die(
+    variants,
+    *,
+    discr_type="unsigned_int_die",
+    discr_offset=0,
+    size=8,
+    variant_part_children=(),
+    children=(),
+):
+    """
+    Return a DW_TAG_structure_type DIE named "Enum" containing a
+    DW_TAG_variant_part, like a Rust enum.
+
+    variants is a sequence of (name, attribs) pairs, where attribs are the
+    attributes of the DW_TAG_variant, or DwarfDies to use as variants as is.
+    Each (name, attribs) variant has one member named name whose type is an
+    empty structure named name of the given size. If discr_type is None, the
+    variant part has no discriminant.
+    """
+    variant_part_attribs = []
+    variant_part_dies = []
+    if discr_type is not None:
+        variant_part_attribs.append(
+            DwarfAttrib(DW_AT.discr, DW_FORM.ref4, "discr_member_die")
+        )
+        variant_part_dies.append(DwarfLabel("discr_member_die"))
+        variant_part_dies.append(
+            DwarfDie(
+                DW_TAG.member,
+                (
+                    DwarfAttrib(DW_AT.type, DW_FORM.ref4, discr_type),
+                    DwarfAttrib(
+                        DW_AT.data_member_location, DW_FORM.data1, discr_offset
+                    ),
+                    DwarfAttrib(DW_AT.artificial, DW_FORM.flag_present, True),
+                ),
+            )
+        )
+    variant_struct_dies = []
+    for variant in variants:
+        if isinstance(variant, DwarfDie):
+            variant_part_dies.append(variant)
+            continue
+        name, attribs = variant
+        variant_part_dies.append(
+            DwarfDie(
+                DW_TAG.variant,
+                attribs,
+                (
+                    DwarfDie(
+                        DW_TAG.member,
+                        (
+                            DwarfAttrib(DW_AT.name, DW_FORM.string, name),
+                            DwarfAttrib(
+                                DW_AT.type, DW_FORM.ref4, f"variant_{name}_die"
+                            ),
+                            DwarfAttrib(DW_AT.data_member_location, DW_FORM.data1, 0),
+                        ),
+                    ),
+                ),
+            )
+        )
+        variant_struct_dies.append(DwarfLabel(f"variant_{name}_die"))
+        variant_struct_dies.append(
+            DwarfDie(
+                DW_TAG.structure_type,
+                (
+                    DwarfAttrib(DW_AT.name, DW_FORM.string, name),
+                    DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, size),
+                ),
+            )
+        )
+    return DwarfDie(
+        DW_TAG.structure_type,
+        (
+            DwarfAttrib(DW_AT.name, DW_FORM.string, "Enum"),
+            DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, size),
+        ),
+        (
+            *children,
+            DwarfDie(
+                DW_TAG.variant_part,
+                variant_part_attribs,
+                (*variant_part_dies, *variant_part_children),
+            ),
+            *variant_struct_dies,
+        ),
+    )
+
+
+def variant_test_member(prog, name, size=8):
+    return TypeMember(prog.struct_type(name, size, ()), name)
 
 
 def wrap_test_type_dies(*dies):
@@ -468,6 +578,71 @@ class TestTypes(TestCase):
         )
         self.assertIdentical(prog.type("TEST").type, prog.float_type("float", 4, "big"))
 
+    def test_zero_size_base_type(self):
+        # Rust's unit type.
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "WithUnit"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 4),
+                    ),
+                    (
+                        DwarfDie(
+                            DW_TAG.member,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "x"),
+                                DwarfAttrib(
+                                    DW_AT.data_member_location, DW_FORM.data1, 0
+                                ),
+                                DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                            ),
+                        ),
+                        DwarfDie(
+                            DW_TAG.member,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "u"),
+                                DwarfAttrib(
+                                    DW_AT.data_member_location, DW_FORM.data1, 4
+                                ),
+                                DwarfAttrib(DW_AT.type, DW_FORM.ref4, "unit_die"),
+                            ),
+                        ),
+                    ),
+                ),
+                *labeled_int_die,
+                DwarfLabel("unit_die"),
+                DwarfDie(
+                    DW_TAG.base_type,
+                    (
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 0),
+                        DwarfAttrib(DW_AT.encoding, DW_FORM.data1, DW_ATE.unsigned),
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "()"),
+                    ),
+                ),
+            ),
+            lang=DW_LANG.Rust,
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.struct_type(
+                "WithUnit",
+                4,
+                (
+                    TypeMember(
+                        prog.int_type("int", 4, True, language=Language.RUST), "x", 0
+                    ),
+                    TypeMember(
+                        prog.struct_type("()", 0, (), language=Language.RUST), "u", 32
+                    ),
+                ),
+                language=Language.RUST,
+            ),
+        )
+        obj = Object.from_bytes_(prog, prog.type("TEST"), b"\x01\x00\x00\x00")
+        self.assertEqual(obj.value_(), {"x": 1, "u": {}})
+
     def test_byteorder_by_name(self):
         # The only producer that uses DW_AT_endianity that I could find is GCC
         # for the scalar_storage_order type attribute (see
@@ -691,6 +866,19 @@ class TestTypes(TestCase):
             )
         )
         self.assertIdentical(prog.type("TEST").type, prog.struct_type(None, 0, ()))
+
+    def test_struct_large_byte_size(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (DwarfAttrib(DW_AT.byte_size, DW_FORM.data8, 0x100000004),),
+                )
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type, prog.struct_type(None, 0x100000004, ())
+        )
 
     def test_struct_incomplete(self):
         prog = dwarf_program(
@@ -1042,6 +1230,64 @@ class TestTypes(TestCase):
                         language=Language.CPP,
                     ),
                 )
+
+    def test_incomplete_to_complete_namespace_rust(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.pointer_type,
+                    (
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 8),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "incomplete_struct_die"),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.namespace,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.string, "core"),),
+                    (
+                        DwarfLabel("incomplete_struct_die"),
+                        DwarfDie(
+                            DW_TAG.structure_type,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "Point"),
+                                DwarfAttrib(
+                                    DW_AT.declaration, DW_FORM.flag_present, True
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.namespace,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.string, "core"),),
+                    (
+                        DwarfDie(
+                            DW_TAG.structure_type,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "Point"),
+                                DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 8),
+                            ),
+                        ),
+                    ),
+                ),
+                # Incorrect structure we should not access
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "Point"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 4),
+                    ),
+                ),
+            ),
+            lang=DW_LANG.Rust,
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.pointer_type(
+                prog.struct_type("Point", 8, (), language=Language.RUST),
+                language=Language.RUST,
+            ),
+        )
 
     def test_incomplete_to_complete_specification(self):
         for version in (4, 5):
@@ -1742,6 +1988,440 @@ class TestTypes(TestCase):
                 ),
             ),
         )
+
+    def test_variant_part(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die(
+                    (
+                        ("None", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                        ("Some", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 1),)),
+                    ),
+                    children=(
+                        DwarfDie(
+                            DW_TAG.template_type_parameter,
+                            (
+                                DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "T"),
+                            ),
+                        ),
+                    ),
+                ),
+                *labeled_unsigned_int_die,
+                *labeled_int_die,
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.union_type(
+                "Enum",
+                8,
+                (
+                    TypeMember(prog.int_type("unsigned int", 4, False)),
+                    variant_test_member(prog, "None"),
+                    variant_test_member(prog, "Some"),
+                ),
+                template_parameters=(
+                    TypeTemplateParameter(prog.int_type("int", 4, True), "T"),
+                ),
+                discriminants=(0, 1),
+            ),
+        )
+
+    def test_variant_part_default(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die(
+                    (
+                        ("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                        ("B", ()),
+                        ("C", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 2),)),
+                    ),
+                    discr_offset=4,
+                ),
+                *labeled_unsigned_int_die,
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.union_type(
+                "Enum",
+                8,
+                (
+                    TypeMember(prog.int_type("unsigned int", 4, False), None, 32),
+                    variant_test_member(prog, "A"),
+                    variant_test_member(prog, "B"),
+                    variant_test_member(prog, "C"),
+                ),
+                discriminants=(0, None, 2),
+            ),
+        )
+
+    def test_variant_part_typedef_discr(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die(
+                    (
+                        ("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                        ("B", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 1),)),
+                    ),
+                    discr_type="typedef_die",
+                ),
+                DwarfLabel("typedef_die"),
+                DwarfDie(
+                    DW_TAG.typedef,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "u32"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "unsigned_int_die"),
+                    ),
+                ),
+                *labeled_unsigned_int_die,
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.union_type(
+                "Enum",
+                8,
+                (
+                    TypeMember(
+                        prog.typedef_type(
+                            "u32", prog.int_type("unsigned int", 4, False)
+                        )
+                    ),
+                    variant_test_member(prog, "A"),
+                    variant_test_member(prog, "B"),
+                ),
+                discriminants=(0, 1),
+            ),
+        )
+
+    def _test_discr_values(self, discr_die, values, little_endian=True):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die(
+                    [
+                        (f"V{i}", (DwarfAttrib(DW_AT.discr_value, form, value),))
+                        for i, (form, value, _) in enumerate(values)
+                    ],
+                    discr_type="discr_die",
+                    size=16,
+                ),
+                DwarfLabel("discr_die"),
+                discr_die,
+            ),
+            little_endian=little_endian,
+        )
+        self.assertEqual(
+            prog.type("TEST").type.discriminants,
+            tuple(expected for _, _, expected in values),
+        )
+
+    def test_variant_part_discr_value_unsigned(self):
+        self._test_discr_values(
+            unsigned_int_die,
+            (
+                (DW_FORM.data1, 0x80, 128),
+                (DW_FORM.data2, 0x8000, 32768),
+                (DW_FORM.data4, 0xFFFFFFFE, 4294967294),
+                (DW_FORM.data8, 7, 7),
+                (DW_FORM.udata, 5, 5),
+                (DW_FORM.sdata, -1, 4294967295),
+                (DW_FORM.block1, b"\x01\x02", 0x201),
+                (DW_FORM.data16, 3, 3),
+            ),
+        )
+
+    def test_variant_part_discr_value_signed(self):
+        self._test_discr_values(
+            int_die,
+            (
+                (DW_FORM.data1, 0xFF, -1),
+                (DW_FORM.data1, 0x7F, 127),
+                (DW_FORM.data2, 0xFFFE, -2),
+                (DW_FORM.data4, 0x80000000, -2147483648),
+                (DW_FORM.data8, 0xFFFFFFFFFFFFFFFD, -3),
+                (DW_FORM.udata, 0xFFFFFFFC, -4),
+                (DW_FORM.sdata, -5, -5),
+                (DW_FORM.block1, b"\xfa", -6),
+                (DW_FORM.data16, 2**128 - 7, -7),
+            ),
+        )
+
+    def test_variant_part_discr_value_signed_char(self):
+        self._test_discr_values(
+            signed_char_die,
+            ((DW_FORM.data1, 0xFF, -1), (DW_FORM.data1, 1, 1)),
+        )
+
+    def test_variant_part_discr_value_128(self):
+        for little_endian in (True, False):
+            byteorder = "little" if little_endian else "big"
+            with self.subTest(little_endian=little_endian):
+                self._test_discr_values(
+                    u128_die,
+                    (
+                        (DW_FORM.block1, (1).to_bytes(16, byteorder), 1),
+                        (DW_FORM.data16, 2**64 - 1, 2**64 - 1),
+                        (DW_FORM.data1, 0xFF, 255),
+                        (DW_FORM.udata, 2**64 - 2, 2**64 - 2),
+                    ),
+                    little_endian=little_endian,
+                )
+                self._test_discr_values(
+                    i128_die,
+                    (
+                        (DW_FORM.block1, b"\xff" * 16, -1),
+                        (DW_FORM.data16, 2**128 - 2**63, -(2**63)),
+                        (DW_FORM.data16, 2**63 - 1, 2**63 - 1),
+                        (DW_FORM.data1, 0xFE, -2),
+                        (DW_FORM.sdata, -3, -3),
+                    ),
+                    little_endian=little_endian,
+                )
+
+    def test_variant_part_discr_value_too_large(self):
+        for discr_die, discr_value in (
+            (u128_die, DwarfAttrib(DW_AT.discr_value, DW_FORM.data16, 2**64)),
+            (i128_die, DwarfAttrib(DW_AT.discr_value, DW_FORM.data16, 2**63)),
+            (i128_die, DwarfAttrib(DW_AT.discr_value, DW_FORM.data16, 2**127)),
+        ):
+            with self.subTest(discr_value=discr_value):
+                prog = dwarf_program(
+                    wrap_test_type_dies(
+                        variant_part_test_die(
+                            (
+                                (
+                                    "A",
+                                    (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),),
+                                ),
+                                ("B", (discr_value,)),
+                            ),
+                            discr_type="discr_die",
+                            size=16,
+                        ),
+                        DwarfLabel("discr_die"),
+                        discr_die,
+                    )
+                )
+                self.assertIdentical(
+                    prog.type("TEST").type,
+                    prog.union_type(
+                        "Enum",
+                        16,
+                        (
+                            variant_test_member(prog, "A", 16),
+                            variant_test_member(prog, "B", 16),
+                        ),
+                    ),
+                )
+
+    def test_variant_part_invalid_discr_value(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die(
+                    (("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.string, "foo"),)),)
+                ),
+                *labeled_unsigned_int_die,
+            )
+        )
+        self.assertRaisesRegex(
+            BadDataError,
+            "DW_TAG_variant has invalid DW_AT_discr_value",
+            prog.type,
+            "TEST",
+        )
+
+    def test_variant_part_invalid_discr(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "Enum"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 8),
+                    ),
+                    (
+                        DwarfDie(
+                            DW_TAG.variant_part,
+                            (DwarfAttrib(DW_AT.discr, DW_FORM.data1, 0),),
+                        ),
+                    ),
+                ),
+            )
+        )
+        self.assertRaisesRegex(
+            BadDataError,
+            "DW_TAG_variant_part has invalid DW_AT_discr",
+            prog.type,
+            "TEST",
+        )
+
+    def test_variant_part_no_discr(self):
+        for variants in ((), ("A",), ("A", "B")):
+            with self.subTest(variants=variants):
+                prog = dwarf_program(
+                    wrap_test_type_dies(
+                        variant_part_test_die(
+                            [(name, ()) for name in variants], discr_type=None
+                        ),
+                    )
+                )
+                self.assertIdentical(
+                    prog.type("TEST").type,
+                    prog.union_type(
+                        "Enum",
+                        8,
+                        [variant_test_member(prog, name) for name in variants],
+                    ),
+                )
+
+    def test_variant_part_no_discr_value(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                variant_part_test_die((("A", ()),)),
+                *labeled_unsigned_int_die,
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.union_type(
+                "Enum",
+                8,
+                (
+                    TypeMember(prog.int_type("unsigned int", 4, False)),
+                    variant_test_member(prog, "A"),
+                ),
+                discriminants=(None,),
+            ),
+        )
+
+    def test_variant_part_unsupported_discr(self):
+        for name, variants, discr_type, extra_dies in (
+            (
+                "discr_list",
+                (
+                    ("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                    (
+                        "B",
+                        (DwarfAttrib(DW_AT.discr_list, DW_FORM.block1, b"\x00\x01"),),
+                    ),
+                ),
+                "unsigned_int_die",
+                labeled_unsigned_int_die,
+            ),
+            (
+                "multiple defaults",
+                (
+                    ("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                    ("B", ()),
+                    ("C", ()),
+                ),
+                "unsigned_int_die",
+                labeled_unsigned_int_die,
+            ),
+            (
+                "non-integer discriminant",
+                (
+                    ("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),
+                    ("B", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 1),)),
+                ),
+                "float_die",
+                labeled_float_die,
+            ),
+        ):
+            with self.subTest(name):
+                prog = dwarf_program(
+                    wrap_test_type_dies(
+                        variant_part_test_die(variants, discr_type=discr_type),
+                        *extra_dies,
+                    )
+                )
+                self.assertIdentical(
+                    prog.type("TEST").type,
+                    prog.union_type(
+                        "Enum",
+                        8,
+                        [variant_test_member(prog, name) for name, _ in variants],
+                    ),
+                )
+
+    def test_variant_part_unsupported_shape(self):
+        def variant(*children):
+            return DwarfDie(
+                DW_TAG.variant,
+                (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 1),),
+                children,
+            )
+
+        def member(name, offset=0):
+            return DwarfDie(
+                DW_TAG.member,
+                (
+                    DwarfAttrib(DW_AT.name, DW_FORM.string, name),
+                    DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                    DwarfAttrib(DW_AT.data_member_location, DW_FORM.data1, offset),
+                ),
+            )
+
+        variants = (("A", (DwarfAttrib(DW_AT.discr_value, DW_FORM.data1, 0),)),)
+        for name, kwds, member_names in (
+            (
+                "plain member",
+                {"variants": variants, "children": (member("x"),)},
+                ("x",),
+            ),
+            (
+                "multiple variant parts",
+                {
+                    "variants": variants,
+                    "children": (DwarfDie(DW_TAG.variant_part),),
+                },
+                (),
+            ),
+            (
+                "variant with no members",
+                {"variants": (*variants, variant())},
+                (),
+            ),
+            (
+                "variant with multiple members",
+                {"variants": (*variants, variant(member("x"), member("y", 4)))},
+                (),
+            ),
+            (
+                "nested variant part",
+                {
+                    "variants": (
+                        *variants,
+                        variant(member("x"), DwarfDie(DW_TAG.variant_part)),
+                    )
+                },
+                (),
+            ),
+            (
+                "extra member in variant part",
+                {"variants": variants, "variant_part_children": (member("x"),)},
+                (),
+            ),
+        ):
+            with self.subTest(name):
+                prog = dwarf_program(
+                    wrap_test_type_dies(
+                        variant_part_test_die(**kwds),
+                        *labeled_unsigned_int_die,
+                        *labeled_int_die,
+                    )
+                )
+                int_type = prog.int_type("int", 4, True)
+                self.assertIdentical(
+                    prog.type("TEST").type,
+                    prog.struct_type(
+                        "Enum",
+                        8,
+                        [TypeMember(int_type, name) for name in member_names],
+                    ),
+                )
 
     def test_class(self):
         prog = dwarf_program(
@@ -2636,6 +3316,40 @@ class TestTypes(TestCase):
         prog = dwarf_program(wrap_test_type_dies(DwarfDie(DW_TAG.pointer_type, ())))
         self.assertIdentical(
             prog.type("TEST").type, prog.pointer_type(prog.void_type())
+        )
+
+    def test_pointer_name(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.pointer_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "&int"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                    ),
+                ),
+                *labeled_int_die,
+            )
+        )
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.pointer_type(prog.int_type("int", 4, True), name="&int"),
+        )
+
+    def test_pointer_invalid_name(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(
+                DwarfDie(
+                    DW_TAG.pointer_type,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.data1, 0),),
+                )
+            )
+        )
+        self.assertRaisesRegex(
+            BadDataError,
+            "DW_TAG_pointer_type has invalid DW_AT_name",
+            prog.type,
+            "TEST",
         )
 
     def test_array(self):
@@ -3904,6 +4618,11 @@ class TestTypes(TestCase):
                     prog.type("TEST").type,
                     prog.int_type("int", 4, True, language=Language.C),
                 )
+        prog = dwarf_program(wrap_test_type_dies(int_die), lang=DW_LANG.Rust)
+        self.assertIdentical(
+            prog.type("TEST").type,
+            prog.int_type("int", 4, True, language=Language.RUST),
+        )
         prog = dwarf_program(wrap_test_type_dies(int_die), lang=DW_LANG.BLISS)
         self.assertIdentical(
             prog.type("TEST").type,
@@ -4082,6 +4801,70 @@ class TestTypes(TestCase):
                     ),
                 )
                 self.assertIdentical(prog.type("struct point"), prog.type("TEST").type)
+
+    def test_rust_type_names(self):
+        def struct_die(name, size):
+            return DwarfDie(
+                DW_TAG.structure_type,
+                (
+                    DwarfAttrib(DW_AT.name, DW_FORM.string, name),
+                    DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, size),
+                ),
+            )
+
+        def namespace_die(name, *children):
+            return DwarfDie(
+                DW_TAG.namespace,
+                (DwarfAttrib(DW_AT.name, DW_FORM.string, name),),
+                children,
+            )
+
+        structural_names = (
+            ("&dyn rtest::Animal", 16),
+            ("(alloc::string::String, u8)", 32),
+            ("<rtest::Point as core::fmt::Debug>::{vtable_type}", 24),
+        )
+        prog = dwarf_program(
+            (
+                namespace_die("rtest", struct_die("Point", 8)),
+                namespace_die(
+                    "alloc", namespace_die("string", struct_die("String", 24))
+                ),
+                *(struct_die(name, size) for name, size in structural_names),
+                DwarfDie(
+                    DW_TAG.base_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "()"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 0),
+                        DwarfAttrib(DW_AT.encoding, DW_FORM.data1, DW_ATE.unsigned),
+                    ),
+                ),
+            ),
+            lang=DW_LANG.Rust,
+        )
+        prog.language = Language.RUST
+
+        point = prog.type("rtest::Point")
+        self.assertIdentical(
+            point, prog.struct_type("Point", 8, (), language=Language.RUST)
+        )
+        self.assertIdentical(
+            prog.type("alloc::string::String"),
+            prog.struct_type("String", 24, (), language=Language.RUST),
+        )
+        for name, size in structural_names:
+            with self.subTest(name=name):
+                self.assertIdentical(
+                    prog.type(name),
+                    prog.struct_type(name, size, (), language=Language.RUST),
+                )
+        self.assertIdentical(
+            prog.type("()"), prog.struct_type("()", 0, (), language=Language.RUST)
+        )
+        self.assertIdentical(
+            prog.type("&rtest::Point"),
+            prog.pointer_type(point, name="&rtest::Point", language=Language.RUST),
+        )
 
     def test_namespaces(self):
         def make_composite_die(tag: DW_TAG, name: str) -> DwarfDie:
@@ -4451,6 +5234,78 @@ class TestTypes(TestCase):
         )
         self.assertEqual(alignof(prog.type("TEST")), 64)
 
+    def test_alignment_after_declaration(self):
+        prog = dwarf_program(
+            (
+                DwarfLabel("complete_die"),
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "cacheline"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 64),
+                        DwarfAttrib(DW_AT.alignment, DW_FORM.data1, 64),
+                    ),
+                    (
+                        DwarfDie(
+                            DW_TAG.member,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "x"),
+                                DwarfAttrib(
+                                    DW_AT.data_member_location, DW_FORM.data1, 0
+                                ),
+                                DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                            ),
+                        ),
+                    ),
+                ),
+                DwarfLabel("declaration_die"),
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "cacheline"),
+                        DwarfAttrib(DW_AT.declaration, DW_FORM.flag_present, True),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.typedef,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "COMPLETE"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "complete_die"),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.typedef,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "DECLARED"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "declaration_die"),
+                    ),
+                ),
+                *labeled_int_die,
+            )
+        )
+        type = prog.type("COMPLETE").type
+        self.assertEqual(alignof(type), 64)
+        self.assertEqual(alignof(prog.type("DECLARED").type), 64)
+        self.assertEqual(alignof(type), 64)
+
+    def test_many_skipped_attribs(self):
+        prog = dwarf_program(
+            (
+                DwarfDie(
+                    DW_TAG.typedef,
+                    [
+                        # Test a mix of large and small attribute sizes.
+                        *([DwarfAttrib(DW_AT.hi_user, DW_FORM.data8, 0)] * 32),
+                        *([DwarfAttrib(DW_AT.hi_user, DW_FORM.data1, 0)] * 64),
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "TEST"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                    ],
+                ),
+                *labeled_int_die,
+            )
+        )
+        self.assertIdentical(prog.type("TEST").type, prog.int_type("int", 4, True))
+
 
 class TestObjects(TestCase):
     def test_constant_signed_enum(self):
@@ -4550,6 +5405,67 @@ class TestObjects(TestCase):
                 4096,
             ),
         )
+
+    def test_constant_declaration_enum(self):
+        # enumerator children on a declaration enumeration_type should be
+        # ignored.
+        prog = dwarf_program(
+            (
+                DwarfDie(
+                    DW_TAG.enumeration_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "color"),
+                        DwarfAttrib(DW_AT.declaration, DW_FORM.flag_present, True),
+                    ),
+                    (
+                        DwarfDie(
+                            DW_TAG.enumerator,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "RED"),
+                                DwarfAttrib(DW_AT.const_value, DW_FORM.data1, 0),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+        )
+        self.assertRaises(ObjectNotFoundError, prog.constant, "RED")
+
+    def test_constant_enum_specification_not_enum(self):
+        # A declaration DW_TAG_enumeration_type whose definition (via
+        # DW_AT_specification) is something other than an enumerated type.
+        prog = dwarf_program(
+            (
+                *labeled_int_die,
+                DwarfLabel("declaration"),
+                DwarfDie(
+                    DW_TAG.enumeration_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "color"),
+                        DwarfAttrib(DW_AT.type, DW_FORM.ref4, "int_die"),
+                        DwarfAttrib(DW_AT.declaration, DW_FORM.flag_present, True),
+                    ),
+                    (
+                        DwarfDie(
+                            DW_TAG.enumerator,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "RED"),
+                                DwarfAttrib(DW_AT.const_value, DW_FORM.data1, 0),
+                            ),
+                        ),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.structure_type,
+                    (
+                        DwarfAttrib(DW_AT.name, DW_FORM.string, "color"),
+                        DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 4),
+                        DwarfAttrib(DW_AT.specification, DW_FORM.ref4, "declaration"),
+                    ),
+                ),
+            )
+        )
+        self.assertRaises(ObjectNotFoundError, prog.constant, "RED")
 
     def test_function(self):
         prog = dwarf_program(
@@ -7069,10 +7985,56 @@ class TestProgram(TestCase):
         self.assertEqual(
             dwarf_program(dies, lang=DW_LANG.C_plus_plus_14).language, Language.CPP
         )
+        self.assertEqual(dwarf_program(dies, lang=DW_LANG.Rust).language, Language.RUST)
 
         self.assertEqual(
             dwarf_program(dies, lang=DW_LANG.C_plus_plus).object("main").type_.language,
             Language.CPP,
+        )
+
+    def test_language_main_subprogram(self):
+        def dies(main_subprogram):
+            return (
+                DwarfDie(
+                    DW_TAG.namespace,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.string, "core"),),
+                    (
+                        DwarfDie(
+                            DW_TAG.subprogram,
+                            (DwarfAttrib(DW_AT.name, DW_FORM.string, "main"),),
+                        ),
+                    ),
+                ),
+                DwarfDie(
+                    DW_TAG.namespace,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.string, "rtest"),),
+                    (
+                        DwarfDie(
+                            DW_TAG.subprogram,
+                            (
+                                DwarfAttrib(DW_AT.name, DW_FORM.string, "main"),
+                                *(
+                                    (
+                                        DwarfAttrib(
+                                            DW_AT.main_subprogram,
+                                            DW_FORM.flag_present,
+                                            True,
+                                        ),
+                                    )
+                                    if main_subprogram
+                                    else ()
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            )
+
+        self.assertEqual(
+            dwarf_program(dies(True), lang=DW_LANG.Rust).language, Language.RUST
+        )
+        self.assertEqual(
+            dwarf_program(dies(False), lang=DW_LANG.Rust).language, DEFAULT_LANGUAGE
         )
 
     def test_reference_counting(self):
@@ -7141,12 +8103,47 @@ class TestProgram(TestCase):
 
 
 class TestCompressedDebugSections(TestCase):
+    # int_die using DW_FORM_strp instead of DW_FORM_string to exercise
+    # .{z,}debug_str.
+    int_die = DwarfDie(
+        DW_TAG.base_type,
+        (
+            DwarfAttrib(DW_AT.byte_size, DW_FORM.data1, 4),
+            DwarfAttrib(DW_AT.encoding, DW_FORM.data1, DW_ATE.signed),
+            DwarfAttrib(DW_AT.name, DW_FORM.strp, "int"),
+        ),
+    )
+
     def test_zlib_gnu(self):
-        prog = dwarf_program(wrap_test_type_dies(int_die), compress="zlib-gnu")
+        prog = dwarf_program(wrap_test_type_dies(self.int_die), compress="zlib-gnu")
         self.assertIdentical(prog.type("TEST").type, prog.int_type("int", 4, True))
 
     def test_zlib_gabi(self):
-        prog = dwarf_program(wrap_test_type_dies(int_die), compress="zlib-gabi")
+        prog = dwarf_program(wrap_test_type_dies(self.int_die), compress="zlib-gabi")
+        self.assertIdentical(prog.type("TEST").type, prog.int_type("int", 4, True))
+
+    def test_zlib_gabi_relocatable(self):
+        prog = dwarf_program(
+            wrap_test_type_dies(self.int_die),
+            compress="zlib-gabi",
+            elf_type=ET.REL,
+            sections=(
+                ElfSection(
+                    name=".symtab",
+                    sh_type=SHT.SYMTAB,
+                    data=bytes(24),
+                    sh_entsize=24,
+                ),
+                ElfSection(
+                    name=".rela.debug_info",
+                    sh_type=SHT.RELA,
+                    data=bytes(24),  # R_X86_64_NONE
+                    sh_link=".symtab",
+                    sh_info=".debug_info",
+                    sh_entsize=24,
+                ),
+            ),
+        )
         self.assertIdentical(prog.type("TEST").type, prog.int_type("int", 4, True))
 
 
@@ -8921,6 +9918,106 @@ class TestSourceLocation(TestCase):
         self.assertEqual(locs[0].name(), "callee")
         self.assertEqual(tuple(locs[1]), ("/usr/src/main.c", 2, 2))
         self.assertEqual(locs[1].name(), "caller")
+
+    def test_function_in_namespace(self):
+        prog = self.dwarf_lnp_program(
+            dies=(
+                *labeled_int_die,
+                DwarfDie(
+                    DW_TAG.namespace,
+                    (DwarfAttrib(DW_AT.name, DW_FORM.string, "moho"),),
+                    (
+                        DwarfDie(
+                            DW_TAG.namespace,
+                            (DwarfAttrib(DW_AT.name, DW_FORM.string, "eve"),),
+                            (
+                                DwarfDie(
+                                    DW_TAG.subprogram,
+                                    (
+                                        DwarfAttrib(
+                                            DW_AT.name, DW_FORM.string, "caller"
+                                        ),
+                                        DwarfAttrib(DW_AT.low_pc, DW_FORM.addr, 0x100),
+                                        DwarfAttrib(DW_AT.high_pc, DW_FORM.addr, 0x108),
+                                    ),
+                                    (
+                                        DwarfDie(
+                                            DW_TAG.variable,
+                                            (
+                                                DwarfAttrib(
+                                                    DW_AT.name, DW_FORM.string, "x"
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.type, DW_FORM.ref4, "int_die"
+                                                ),
+                                            ),
+                                        ),
+                                        DwarfDie(
+                                            DW_TAG.inlined_subroutine,
+                                            (
+                                                DwarfAttrib(
+                                                    DW_AT.abstract_origin,
+                                                    DW_FORM.ref4,
+                                                    "callee_die",
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.low_pc, DW_FORM.addr, 0x104
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.high_pc, DW_FORM.addr, 0x108
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.call_file,
+                                                    DW_FORM.udata,
+                                                    "main.c",
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.call_line, DW_FORM.udata, 2
+                                                ),
+                                                DwarfAttrib(
+                                                    DW_AT.call_column, DW_FORM.udata, 2
+                                                ),
+                                            ),
+                                        ),
+                                    ),
+                                ),
+                                DwarfLabel("callee_die"),
+                                DwarfDie(
+                                    DW_TAG.subprogram,
+                                    (
+                                        DwarfAttrib(
+                                            DW_AT.name, DW_FORM.string, "callee"
+                                        ),
+                                    ),
+                                ),
+                            ),
+                        ),
+                    ),
+                ),
+            ),
+            lnp=create_dwarf_lnp(
+                (
+                    (0x100, "main.c", 1, 1),
+                    (0x104, "main.c", 6, 4),
+                    (0x108, "main.c", 10, 1),
+                    (0x10C, None, None, None),
+                ),
+                comp_dir="/usr/src",
+                file_name="main.c",
+            ),
+            low_pc=0x100,
+            high_pc=0x10C,
+        )
+        locs = prog.source_location(0x104)
+        self.assertEqual(len(locs), 2)
+        self.assertEqual(tuple(locs[0]), ("/usr/src/main.c", 6, 4))
+        self.assertEqual(locs[0].name(), "callee")
+        self.assertEqual(tuple(locs[1]), ("/usr/src/main.c", 2, 2))
+        self.assertEqual(locs[1].name(), "caller")
+
+        trace = prog.stack_trace_from_pcs([0x105])
+        self.assertEqual([frame.function_name for frame in trace], ["callee", "caller"])
+        self.assertEqual(trace[1].locals(), ["x"])
 
     def test_assembly(self):
         prog = self.dwarf_lnp_program(

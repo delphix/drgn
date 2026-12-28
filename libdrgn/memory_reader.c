@@ -175,6 +175,11 @@ bool drgn_memory_reader_empty(struct drgn_memory_reader *reader)
 		drgn_memory_segment_tree_empty(&reader->physical_segments));
 }
 
+bool drgn_memory_reader_empty_virtual(struct drgn_memory_reader *reader)
+{
+	return drgn_memory_segment_tree_empty(&reader->virtual_segments);
+}
+
 struct drgn_error *
 drgn_memory_reader_add_segment(struct drgn_memory_reader *reader,
 			       uint64_t min_address, uint64_t max_address,
@@ -420,6 +425,35 @@ struct drgn_error *drgn_read_memory_file(void *buf, uint64_t address,
 	return NULL;
 }
 
+struct drgn_error *drgn_read_memory_buffer(void *buf, uint64_t address,
+					   size_t count, uint64_t offset,
+					   void *arg, bool physical)
+{
+	struct drgn_memory_file_segment *file_segment = arg;
+	size_t file_count = 0;
+	if (offset < file_segment->file_size) {
+		file_count = min((uint64_t)count,
+				 file_segment->file_size - offset);
+	}
+	if (!file_segment->zerofill && file_count < count) {
+		return drgn_error_create_fault("memory not saved in core dump",
+					       address + file_count);
+	}
+
+	if (file_count) {
+		uint64_t available = 0;
+		if (offset < file_segment->buf_size)
+			available = file_segment->buf_size - offset;
+		if (file_count > available) {
+			return drgn_error_create_fault("core dump is truncated",
+						       address + available);
+		}
+		memcpy(buf, file_segment->buf + offset, file_count);
+	}
+	memset((char *)buf + file_count, '\0', count - file_count);
+	return NULL;
+}
+
 struct drgn_memory_search_iterator {
 	struct drgn_program *prog;
 
@@ -604,8 +638,10 @@ drgn_memory_search_iterator_refill(struct drgn_memory_search_iterator *it,
 		it->physical ? &it->prog->reader.physical_segments
 			     : &it->prog->reader.virtual_segments;
 
-	if (drgn_memory_search_iterator_remaining_bytes(it) >= needed)
+	if (drgn_memory_search_iterator_remaining_bytes(it) >= needed) {
+		*gap_ret = false;
 		return NULL;
+	}
 
 	err = drgn_blocking_check_signals(blocking_state);
 	if (err)

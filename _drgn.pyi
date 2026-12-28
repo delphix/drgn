@@ -109,7 +109,7 @@ class Program:
     core_dump_path: Optional[str]
     """
     Path of the core dump that this program was created from, or ``None`` if it
-    was not created from a core dump.
+    was not created from a core dump file.
     """
 
     language: Language
@@ -808,6 +808,22 @@ class Program:
         """
         ...
 
+    def set_core_dump_buffer(self, buffer: Buffer) -> None:
+        """
+        Set the program to a core dump in memory.
+
+        This is the same as :meth:`set_core_dump()`, except that it takes the
+        contents of the core dump, for example as an :class:`mmap.mmap`. Only
+        ELF core dumps are supported.
+
+        The buffer is not copied. It must not be modified, and if it is a
+        mapped file, the file must not be modified or truncated, for as long as
+        the program exists.
+
+        :param buffer: Contents of core dump.
+        """
+        ...
+
     def set_kernel(self) -> None:
         """
         Set the program to the running operating system kernel.
@@ -1352,10 +1368,14 @@ class Program:
         template_parameters: Sequence[TypeTemplateParameter] = (),
         qualifiers: Qualifiers = Qualifiers.NONE,
         language: Optional[Language] = None,
+        discriminants: Optional[Sequence[Optional[IntegerLike]]] = None,
     ) -> Type:
         """
         Create a new union type. It has kind :attr:`TypeKind.UNION`. Otherwise,
         this is the same as as :meth:`struct_type()`.
+
+        :param discriminants: :attr:`Type.discriminants`. If not ``None``,
+            the first member must have an integer type.
         """
         ...
 
@@ -1462,6 +1482,7 @@ class Program:
         size: Optional[int] = None,
         byteorder: Optional[str] = None,
         *,
+        name: Optional[str] = None,
         qualifiers: Qualifiers = Qualifiers.NONE,
         language: Optional[Language] = None,
     ) -> Type:
@@ -1473,6 +1494,8 @@ class Program:
             default pointer size.
         :param byteorder: :attr:`Type.byteorder`, or ``None`` to use the
             program's default byte order.
+        :param name: :attr:`Type.name`, or ``None`` if the pointer type
+            doesn't have a name.
         :param qualifiers: :attr:`Type.qualifiers`
         :param lang: :attr:`Type.language`
         """
@@ -2395,6 +2418,24 @@ class Language:
     CPP: ClassVar[Language]
     """The C++ programming language."""
 
+    RUST: ClassVar[Language]
+    """
+    The Rust programming language.
+
+    Operators and literals follow C's rules, which differ from Rust's:
+
+    * ``u8``, ``i8``, ``u16``, ``i16``, and ``bool`` are promoted to ``int``
+      first, so ``~`` on a ``u8`` returns a negative ``int``, and ``u8``
+      arithmetic doesn't wrap at 256.
+    * Operands of different types are converted to a common type instead of
+      being rejected; for example, comparing an ``i32`` with a ``u32`` converts
+      both to ``unsigned int``, so -1 is not less than 0.
+    * Overflow wraps instead of panicking, and shifting by the width of the
+      type or more returns 0.
+    * Results can have C type names like ``int`` and ``unsigned int``, and
+      integer literals are ``int``.
+    """
+
 class Object:
     """
     An ``Object`` represents a symbol or value in a program. An object may
@@ -2715,8 +2756,10 @@ class Object:
         object of the directly corresponding Python type (``int``, ``float``,
         ``bool``). For pointers, this returns the address value of the pointer.
         For enums, this returns an ``int``. For structures and unions, this
-        returns a ``dict`` of members. For arrays, this returns a ``list`` of
-        values.
+        returns a ``dict`` of members. For discriminated unions, the ``dict``
+        only contains the active variant (see :meth:`variant_()`), or is empty
+        if the discriminant matches no variant (for example, in uninitialized
+        memory). For arrays, this returns a ``list`` of values.
 
         .. note::
             Helpers that wish to accept an argument that may be an
@@ -2790,6 +2833,50 @@ class Object:
         True
 
         :param designator: One or more member references or array subscripts.
+        """
+        ...
+
+    def discriminant_(self) -> Object:
+        """
+        Get the discriminant of this object.
+
+        This is valid for discriminated unions (see
+        :attr:`Type.discriminants`) and pointers to them. If the object is a
+        pointer, it is automatically dereferenced first.
+
+        :raises TypeError: if this object is not a discriminated union or a
+            pointer to one
+        """
+        ...
+
+    def variant_(self) -> Object:
+        """
+        Get the active variant of this object.
+
+        This is valid for discriminated unions (see
+        :attr:`Type.discriminants`) and pointers to them. If the object is a
+        pointer, it is automatically dereferenced first. The active variant is
+        the member whose discriminant value is equal to the value of the
+        discriminant, or the default variant if there is no such member.
+
+        >>> print(obj.type_)
+        union Option<u32> {
+                u32; /* discriminant */
+                struct None None; /* 0 */
+                struct Some Some; /* 1 */
+        }
+        >>> obj.type_.discriminants
+        (0, 1)
+        >>> print(obj.discriminant_())
+        (u32)1
+        >>> print(obj.variant_())
+        (struct Some){
+                .__0 = (u32)5,
+        }
+
+        :raises TypeError: if this object is not a discriminated union or a
+            pointer to one
+        :raises LookupError: if no variant is active
         """
         ...
 
@@ -3556,7 +3643,8 @@ class Type:
     name: Final[str]
     """
     Name of this type. This is present for integer, boolean, floating-point,
-    and typedef types.
+    and typedef types, and for pointer types with a name (e.g., Rust pointer
+    types such as ``&T`` or ``*mut T``).
     """
 
     tag: Final[Optional[str]]
@@ -3606,6 +3694,21 @@ class Type:
     """
     List of members of this type, or ``None`` if this is an incomplete type.
     This is present for structure, union, and class types.
+    """
+
+    discriminants: Final[Optional[Sequence[Optional[int]]]]
+    """
+    List of discriminant values of the variants of this type, or ``None`` if
+    this is not a discriminated union. This is only present for union types.
+
+    A discriminated union is a union whose first member is the discriminant
+    and whose other members are variants. The value of the discriminant
+    selects the active variant. Rust enums are represented this way.
+
+    There is one discriminant value for each variant: ``discriminants[i]`` is
+    the value for ``members[i + 1]``. A variant whose discriminant value is
+    ``None`` is the default variant, which is active when the discriminant
+    doesn't match any other variant.
     """
 
     enumerators: Final[Optional[Sequence[TypeEnumerator]]]
@@ -4160,6 +4263,7 @@ _with_lzma: bool
 _with_pcre2: bool
 _with_pcre2_utf: bool
 
+def _parse_addr2line(s: str, /) -> Tuple[str, int]: ...
 def _linux_helper_direct_mapping_offset(__prog: Program) -> int: ...
 def _linux_helper_read_vm(
     prog: Program, pgtable: Object, address: IntegerLike, size: IntegerLike

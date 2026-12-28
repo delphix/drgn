@@ -1,10 +1,11 @@
 // Copyright (c) Meta Platforms, Inc. and affiliates.
 // SPDX-License-Identifier: LGPL-2.1-or-later
 
+#include "drgnpy.h"
+
 #include <inttypes.h>
 #include <math.h>
 
-#include "drgnpy.h"
 #include "../error.h"
 #include "../object.h"
 #include "../serialize.h"
@@ -95,6 +96,12 @@ static int serialize_compound_value(struct drgn_program *prog, char *buf,
 {
 	struct drgn_error *err;
 
+	if (drgn_type_is_discriminated_union(type->underlying_type)) {
+		set_error_type_name("cannot create '%s' value (discriminated unions are not supported)",
+				    drgn_object_type_qualified(type));
+		return -1;
+	}
+
 	if (!PyMapping_Check(value_obj)) {
 		set_error_type_name("'%s' value must be dictionary or mapping",
 				    drgn_object_type_qualified(type));
@@ -150,8 +157,10 @@ static int serialize_compound_value(struct drgn_program *prog, char *buf,
 		struct drgn_object_type member_type;
 		err = drgn_object_type(member_qualified_type,
 				       member_bit_field_size, &member_type);
-		if (err)
+		if (err) {
+			set_drgn_error(err);
 			return -1;
+		}
 		if (serialize_py_object(prog, buf, buf_bit_size,
 					bit_offset + member_bit_offset,
 					PyTuple_GET_ITEM(item, 1),
@@ -212,6 +221,8 @@ static int serialize_py_object(struct drgn_program *prog, char *buf,
 			       PyObject *value_obj,
 			       const struct drgn_object_type *type)
 {
+	drgnpy_recursion_guard(" while creating an Object", -1);
+
 	struct drgn_error *err;
 
 	uint64_t bit_end;
@@ -223,7 +234,7 @@ static int serialize_py_object(struct drgn_program *prog, char *buf,
 		return -1;
 	}
 
-	switch (type->encoding) {
+	SWITCH_ENUM(type->encoding) {
 	case DRGN_OBJECT_ENCODING_SIGNED:
 	case DRGN_OBJECT_ENCODING_UNSIGNED: {
 		if (!PyNumber_Check(value_obj)) {
@@ -286,15 +297,20 @@ static int serialize_py_object(struct drgn_program *prog, char *buf,
 			double fvalue64;
 			struct {
 #if !HOST_LITTLE_ENDIAN
-				float pad;
+				uint32_t pad;
 #endif
 				float fvalue32;
+#if HOST_LITTLE_ENDIAN
+				uint32_t pad;
+#endif
 			};
 		} tmp;
-		if (type->bit_size == 64)
+		if (type->bit_size == 64) {
 			tmp.fvalue64 = fvalue;
-		else
+		} else {
 			tmp.fvalue32 = fvalue;
+			tmp.pad = 0;
+		}
 		serialize_bits(buf, bit_offset, tmp.uvalue, type->bit_size,
 			       type->little_endian);
 		return 0;
@@ -315,6 +331,12 @@ static int serialize_py_object(struct drgn_program *prog, char *buf,
 			break;
 		}
 		break;
+	case DRGN_OBJECT_ENCODING_NONE:
+	case DRGN_OBJECT_ENCODING_INCOMPLETE_BUFFER:
+	case DRGN_OBJECT_ENCODING_INCOMPLETE_INTEGER:
+		set_drgn_error(drgn_error_incomplete_type("cannot create member with %s type",
+							  type->type));
+		return -1;
 	default:
 		break;
 	}
@@ -580,8 +602,17 @@ static PyObject *DrgnObject_compound_value(struct drgn_object *obj,
 
 	DRGN_OBJECT(member, drgn_object_program(obj));
 	struct drgn_type_member *members = drgn_type_members(underlying_type);
-	size_t num_members = drgn_type_num_members(underlying_type);
-	for (size_t i = 0; i < num_members; i++) {
+	size_t begin = 0, end = drgn_type_num_members(underlying_type);
+	if (drgn_type_is_discriminated_union(underlying_type)) {
+		err = drgn_object_variant_index(obj, &begin);
+		if (!err)
+			end = begin + 1;
+		else if (drgn_error_catch(&err, DRGN_ERROR_LOOKUP))
+			end = begin;
+		else
+			return set_drgn_error(err);
+	}
+	for (size_t i = begin; i < end; i++) {
 		struct drgn_qualified_type member_type;
 		uint64_t member_bit_field_size;
 		err = drgn_member_type(&members[i], &member_type,
@@ -594,6 +625,9 @@ static PyObject *DrgnObject_compound_value(struct drgn_object *obj,
 					   member_bit_field_size);
 		if (err)
 			return set_drgn_error(err);
+
+		if (!drgn_object_encoding_is_complete(member.encoding))
+			continue;
 
 		_cleanup_pydecref_ PyObject *member_value =
 			DrgnObject_value_impl(&member);
@@ -651,6 +685,8 @@ static PyObject *DrgnObject_array_value(struct drgn_object *obj,
 
 static PyObject *DrgnObject_value_impl(struct drgn_object *obj)
 {
+	drgnpy_recursion_guard(" while getting the value of an Object", NULL);
+
 	struct drgn_error *err;
 	struct drgn_type *underlying_type;
 
@@ -1382,6 +1418,37 @@ static DrgnObject *DrgnObject_member(DrgnObject *self, PyObject *args,
 	return_ptr(res);
 }
 
+typedef struct drgn_error *drgn_discr_union_op(struct drgn_object *res, const struct drgn_object *obj);
+
+static DrgnObject *DrgnObject_discr_union_op(DrgnObject *self, drgn_discr_union_op *op)
+{
+	struct drgn_error *err;
+	_cleanup_pydecref_ DrgnObject *res = DrgnObject_alloc(DrgnObject_prog(self));
+	if (!res)
+		return NULL;
+	const struct drgn_object *obj = &self->obj;
+	if (drgn_type_kind(drgn_underlying_type(obj->type)) == DRGN_TYPE_POINTER) {
+		err = drgn_object_dereference(&res->obj, obj);
+		if (err)
+			return set_drgn_error(err);
+		obj = &res->obj;
+	}
+	err = op(&res->obj, obj);
+	if (err)
+		return set_drgn_error(err);
+	return_ptr(res);
+}
+
+static DrgnObject *DrgnObject_discr(DrgnObject *self)
+{
+	return DrgnObject_discr_union_op(self, drgn_object_discriminant);
+}
+
+static DrgnObject *DrgnObject_variant(DrgnObject *self)
+{
+	return DrgnObject_discr_union_op(self, drgn_object_variant);
+}
+
 static DrgnObject *DrgnObject_subobject(DrgnObject *self, PyObject *args,
 					PyObject *kwds)
 {
@@ -1660,6 +1727,8 @@ static PyMethodDef DrgnObject_methods[] = {
 	 METH_VARARGS | METH_KEYWORDS, drgn_Object_member__DOC},
 	{"subobject_", (PyCFunction)DrgnObject_subobject,
 	 METH_VARARGS | METH_KEYWORDS, drgn_Object_subobject__DOC},
+	{"discriminant_", (PyCFunction)DrgnObject_discr, METH_NOARGS, drgn_Object_discriminant__DOC},
+	{"variant_", (PyCFunction)DrgnObject_variant, METH_NOARGS, drgn_Object_variant__DOC},
 	{"address_of_", (PyCFunction)DrgnObject_address_of, METH_NOARGS,
 	 drgn_Object_address_of__DOC},
 	{"read_", (PyCFunction)DrgnObject_read, METH_NOARGS,
