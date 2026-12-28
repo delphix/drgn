@@ -186,7 +186,6 @@ void drgn_program_deinit(struct drgn_program *prog)
 
 	free(prog->file_segments);
 	free(prog->vmcoreinfo.raw);
-	free(prog->irq_regs_cached);
 
 	drgn_qmp_conn_deinit(&prog->qmp_conn);
 #ifdef WITH_LIBKDUMPFILE
@@ -298,7 +297,19 @@ DRGN_PROGRAM_FINDER(symbol)
 struct drgn_error *
 drgn_program_check_initialized(struct drgn_program *prog)
 {
-	if (prog->core_fd != -1 || !drgn_memory_reader_empty(&prog->reader)) {
+	if (prog->core_fd != -1 || prog->core
+	    || !drgn_memory_reader_empty(&prog->reader)) {
+		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
+					 "program memory was already initialized");
+	}
+	return NULL;
+}
+
+static struct drgn_error *
+drgn_program_check_initialized_virtual(struct drgn_program *prog)
+{
+	if (prog->core_fd != -1 || prog->core
+	    || !drgn_memory_reader_empty_virtual(&prog->reader)) {
 		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 					 "program memory was already initialized");
 	}
@@ -326,9 +337,11 @@ has_kdump_signature(struct drgn_program *prog, const char *path, bool *ret)
 	return NULL;
 }
 
+// If buf is not NULL, then fd must be -1.
 static struct drgn_error *
-drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
-				       const char *path)
+drgn_program_set_core_dump_internal(struct drgn_program *prog, int fd,
+				    const char *path, const void *buf,
+				    size_t size)
 {
 	struct drgn_error *err;
 	GElf_Ehdr ehdr_mem, *ehdr;
@@ -344,26 +357,31 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 	bool have_vmcoreinfo = prog->vmcoreinfo.raw;
 	bool had_vmcoreinfo = have_vmcoreinfo;
 
-	prog->core_fd = fd;
-	prog->core_path = fd_canonical_path(fd, path);
-	if (!prog->core_path) {
-		err = &drgn_enomem;
-		goto out_fd;
-	}
+	if (!buf) {
+		prog->core_fd = fd;
+		prog->core_path = fd_canonical_path(fd, path);
+		if (!prog->core_path) {
+			err = &drgn_enomem;
+			goto out_fd;
+		}
 
-	err = has_kdump_signature(prog, prog->core_path, &is_kdump);
-	if (err)
-		goto out_path;
-	if (is_kdump) {
-		err = drgn_program_set_kdump(prog);
+		err = has_kdump_signature(prog, prog->core_path, &is_kdump);
 		if (err)
 			goto out_path;
-		return NULL;
+		if (is_kdump) {
+			err = drgn_program_set_kdump(prog);
+			if (err)
+				goto out_path;
+			return NULL;
+		}
 	}
 
 	elf_version(EV_CURRENT);
 
-	prog->core = elf_begin(prog->core_fd, ELF_C_READ, NULL);
+	if (buf)
+		prog->core = elf_memory((char *)buf, size);
+	else
+		prog->core = elf_begin(prog->core_fd, ELF_C_READ, NULL);
 	if (!prog->core) {
 		err = drgn_error_libelf();
 		goto out_path;
@@ -371,7 +389,7 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 
 	ehdr = gelf_getehdr(prog->core, &ehdr_mem);
 	if (!ehdr || ehdr->e_type != ET_CORE) {
-		err = drgn_error_format(DRGN_ERROR_INVALID_ARGUMENT,
+		err = drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 					"not an ELF core file");
 		goto out_elf;
 	}
@@ -469,7 +487,7 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 		}
 	}
 
-	if (have_nt_taskstruct) {
+	if (have_nt_taskstruct && !buf) {
 		/*
 		 * If the core file has an NT_TASKSTRUCT note and is in /proc,
 		 * then it's probably /proc/kcore.
@@ -487,7 +505,7 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 		is_proc_kcore = false;
 	}
 
-	if (have_vmcoreinfo && !is_proc_kcore) {
+	if (have_vmcoreinfo && !is_proc_kcore && !buf) {
 		char *env;
 
 		/* Use libkdumpfile for ELF vmcores if it was requested. */
@@ -523,6 +541,8 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 	}
 
 	/* Second pass: add the segments. */
+	drgn_memory_read_fn read_fn =
+		buf ? drgn_read_memory_buffer : drgn_read_memory_file;
 	for (i = 0, j = 0; i < phnum && j < num_file_segments; i++) {
 		GElf_Phdr phdr_mem, *phdr;
 
@@ -535,10 +555,17 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 		if (phdr->p_type != PT_LOAD)
 			continue;
 
-		prog->file_segments[j].file_offset = phdr->p_offset;
-		prog->file_segments[j].file_size = phdr->p_filesz;
-		prog->file_segments[j].fd = prog->core_fd;
-		prog->file_segments[j].eio_is_fault = false;
+		struct drgn_memory_file_segment *segment = &prog->file_segments[j];
+		segment->file_size = phdr->p_filesz;
+		if (buf) {
+			uint64_t offset = min(phdr->p_offset, (uint64_t)size);
+			segment->buf = (const char *)buf + offset;
+			segment->buf_size = size - offset;
+		} else {
+			segment->file_offset = phdr->p_offset;
+			segment->fd = prog->core_fd;
+			segment->eio_is_fault = false;
+		}
 		/*
 		 * p_filesz < p_memsz is ambiguous for core dumps. The ELF
 		 * specification says that "if the segment's memory size p_memsz
@@ -569,12 +596,10 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 		 * all zeroes and memory that was excluded by makedumpfile for
 		 * another reason, so we're forced to always return zeroes.
 		 */
-		prog->file_segments[j].zerofill = have_vmcoreinfo && !is_proc_kcore;
+		segment->zerofill = have_vmcoreinfo && !is_proc_kcore;
 		err = drgn_program_add_memory_segment(prog, phdr->p_vaddr,
-						      phdr->p_memsz,
-						      drgn_read_memory_file,
-						      &prog->file_segments[j],
-						      false);
+						      phdr->p_memsz, read_fn,
+						      segment, false);
 		if (err)
 			goto out_segments;
 		if (have_phys_addrs &&
@@ -582,8 +607,7 @@ drgn_program_set_core_dump_fd_internal(struct drgn_program *prog, int fd,
 			err = drgn_program_add_memory_segment(prog,
 							      phdr->p_paddr,
 							      phdr->p_memsz,
-							      drgn_read_memory_file,
-							      &prog->file_segments[j],
+							      read_fn, segment,
 							      true);
 			if (err)
 				goto out_segments;
@@ -698,7 +722,8 @@ out_path:
 	free(prog->core_path);
 	prog->core_path = NULL;
 out_fd:
-	close(prog->core_fd);
+	if (prog->core_fd != -1)
+		close(prog->core_fd);
 	prog->core_fd = -1;
 	return err;
 }
@@ -712,7 +737,22 @@ drgn_program_set_core_dump_fd(struct drgn_program *prog, int fd)
 	if (err)
 		return err;
 
-	return drgn_program_set_core_dump_fd_internal(prog, fd, NULL);
+	return drgn_program_set_core_dump_internal(prog, fd, NULL, NULL, 0);
+}
+
+LIBDRGN_PUBLIC struct drgn_error *
+drgn_program_set_core_dump_buffer(struct drgn_program *prog, const void *buf,
+				  size_t size)
+{
+	struct drgn_error *err;
+
+	err = drgn_program_check_initialized(prog);
+	if (err)
+		return err;
+
+	// An empty buffer may be NULL.
+	return drgn_program_set_core_dump_internal(prog, -1, NULL, buf ?: "",
+						   size);
 }
 
 LIBDRGN_PUBLIC struct drgn_error *
@@ -728,7 +768,7 @@ drgn_program_set_core_dump(struct drgn_program *prog, const char *path)
 	if (fd == -1)
 		return drgn_error_create_os("open", errno, path);
 
-	return drgn_program_set_core_dump_fd_internal(prog, fd, path);
+	return drgn_program_set_core_dump_internal(prog, fd, path, NULL, 0);
 }
 
 LIBDRGN_PUBLIC struct drgn_error *
@@ -744,6 +784,10 @@ drgn_program_set_linux_kernel_custom(struct drgn_program *prog,
 {
 	struct drgn_error *err;
 
+	err = drgn_program_check_initialized_virtual(prog);
+	if (err)
+		return err;
+
 	if (!prog->has_platform) {
 		return drgn_error_create(DRGN_ERROR_INVALID_ARGUMENT,
 			"platform must be set before calling set_linux_kernel_custom()");
@@ -758,7 +802,7 @@ drgn_program_set_linux_kernel_custom(struct drgn_program *prog,
 		err = drgn_program_parse_vmcoreinfo(prog, vmcoreinfo,
 						    vmcoreinfo_size);
 		if (err)
-			return err;
+			goto out_vmcoreinfo;
 	}
 
 	/*
@@ -948,6 +992,11 @@ struct drgn_error *drgn_program_cache_auxv(struct drgn_program *prog)
 				       auxv.a_un.a_val);
 			prog->auxv.at_sysinfo_ehdr = auxv.a_un.a_val;
 			break;
+		case AT_PAGESZ:
+			drgn_log_debug(prog, "found AT_PAGESZ %" PRIu64,
+				       auxv.a_un.a_val);
+			prog->auxv.at_pagesz = auxv.a_un.a_val;
+			break;
 		}
 	}
 #undef visit_aux_members
@@ -1105,7 +1154,6 @@ drgn_program_cache_core_dump_threads(struct drgn_program *prog)
 	size_t phnum, i;
 	bool found_prstatus = false;
 	uint32_t first_prstatus_tid;
-	bool found_prpsinfo = false;
 	uint32_t prpsinfo_pid;
 	_cleanup_free_ char *prpsinfo_fname = NULL;
 
@@ -1160,10 +1208,11 @@ drgn_program_cache_core_dump_threads(struct drgn_program *prog)
 			const char *name;
 
 			name = (char *)data->d_buf + name_offset;
-			if (strncmp(name, "CORE", nhdr.n_namesz) != 0)
+			if (nhdr.n_namesz != sizeof("CORE")
+			    || memcmp(name, "CORE", sizeof("CORE")) != 0)
 				continue;
 
-			if (nhdr.n_type == NT_PRPSINFO) {
+			if (nhdr.n_type == NT_PRPSINFO && !prpsinfo_fname) {
 				err = get_prpsinfo_pid(prog,
 						       (char *)data->d_buf + desc_offset,
 						       nhdr.n_descsz,
@@ -1176,7 +1225,6 @@ drgn_program_cache_core_dump_threads(struct drgn_program *prog)
 						       &prpsinfo_fname);
 				if (err)
 					goto err;
-				found_prpsinfo = true;
 			} else if (nhdr.n_type == NT_PRSTATUS) {
 				uint32_t tid;
 				err = drgn_program_cache_prstatus_entry(prog,
@@ -1201,7 +1249,7 @@ drgn_program_cache_core_dump_threads(struct drgn_program *prog)
 out:
 	prog->core_dump_threads_cached = true;
 	if (!(prog->flags & DRGN_PROGRAM_IS_LINUX_KERNEL)) {
-		if (found_prpsinfo) {
+		if (prpsinfo_fname) {
 			struct drgn_thread_set_iterator it =
 				drgn_thread_set_search(&prog->thread_set,
 						       &prpsinfo_pid);
